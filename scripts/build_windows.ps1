@@ -10,7 +10,7 @@ Set-Location $Root
 $env:PYTHONNOUSERSITE = "1"
 $env:PYINSTALLER_CONFIG_DIR = Join-Path $Root ".pyinstaller"
 
-$VenvPython = Join-Path (Split-Path -Parent $Root) ".venv\Scripts\python.exe"
+$VenvPython = Join-Path $Root ".venv\Scripts\python.exe"
 if (Test-Path $VenvPython) {
     $Python = $VenvPython
 } else {
@@ -29,13 +29,13 @@ Remove-Item -LiteralPath "build", "dist" -Recurse -Force -ErrorAction SilentlyCo
 & $Python -m PyInstaller `
     --noconfirm `
     --clean `
-    "work-scheduler-v3.spec"
+    "work-scheduler-v4.spec"
 
 if ($LASTEXITCODE -ne 0) {
     throw "PyInstaller build failed with exit code $LASTEXITCODE"
 }
 
-$DistDir = Join-Path $Root "dist\work-scheduler-v3"
+$DistDir = Join-Path $Root "dist\work-scheduler-v4"
 if (-not (Test-Path $DistDir)) {
     throw "Build output folder was not created: $DistDir"
 }
@@ -44,7 +44,7 @@ $RunBat = Join-Path $DistDir "run.bat"
 @'
 @echo off
 cd /d "%~dp0"
-start "" "%~dp0work-scheduler-v3.exe"
+start "" "%~dp0work-scheduler-v4.exe"
 '@ | Set-Content -LiteralPath $RunBat -Encoding Default
 
 $ReadmeTxt = Join-Path $DistDir "README.txt"
@@ -54,7 +54,7 @@ $ReadmeTxt = Join-Path $DistDir "README.txt"
 근무 조건을 입력하면 월별 근무표를 자동으로 만들어 주는 프로그램입니다.
 
 [실행 방법]
-1. 이 폴더의 work-scheduler-v3.exe 또는 run.bat을 실행합니다.
+1. 이 폴더의 work-scheduler-v4.exe 또는 run.bat을 실행합니다.
 2. 잠시 기다리면 브라우저가 자동으로 열립니다.
 3. 브라우저에서 근무표를 작성합니다.
 
@@ -83,7 +83,7 @@ $ReadmeTxt = Join-Path $DistDir "README.txt"
 - 업로드한 엑셀 서식과 생성한 결과 파일은 사용자의 PC 안에서 처리됩니다.
 '@ | Set-Content -LiteralPath $ReadmeTxt -Encoding UTF8
 
-$ZipPath = Join-Path $Root "dist\work-scheduler-v3-windows.zip"
+$ZipPath = Join-Path $Root "dist\work-scheduler-v4-windows.zip"
 if (Test-Path $ZipPath) {
     Remove-Item -LiteralPath $ZipPath -Force
 }

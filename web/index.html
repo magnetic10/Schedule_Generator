@@ -3,9 +3,9 @@
   <head>
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
-    <title>근무표 생성기 V3</title>
+    <title>근무표 생성기 V4</title>
     <link rel="icon" href="data:," />
-    <link rel="stylesheet" href="/web/styles.css?v=20260513-template-help-text" />
+    <link rel="stylesheet" href="/web/styles.css?v=20260520-all-updates" />
   </head>
   <body>
     <button id="sidebarToggleBtn" class="sidebar-toggle" type="button" aria-expanded="true" aria-controls="sidebarPanel" title="좌측 바 접기">‹</button>
@@ -104,10 +104,11 @@
 
         <section class="sidebar-section">
           <h2>기타 근무 <span class="help" tabindex="0" data-tip="훈련/교육/특휴 등 기타 유형을 추가합니다.">?</span></h2>
-          <div class="special-form">
+          <div id="specialForm" class="special-form">
             <input id="specialCodeInput" maxlength="1" placeholder="약어" />
             <input id="specialHoursInput" type="number" min="0" max="24" placeholder="시간" />
             <button id="addSpecialBtn" type="button">추가</button>
+            <button id="cancelSpecialEditBtn" type="button" class="hidden">취소</button>
           </div>
           <div id="specialList" class="special-list"></div>
         </section>
@@ -193,34 +194,30 @@
             <div id="shiftColorDetailPanel" class="shift-color-list hidden">
               <div class="shift-color-row">
                 <span class="shift-color-preview" data-shift-preview="day">주</span>
-                <input id="shiftColorDay" class="hex-input" type="text" maxlength="7" spellcheck="false" aria-label="주간 배경색" />
-                <label><input id="shiftTransparentDay" type="checkbox" /> 투명</label>
+                <input id="shiftColorDay" class="hex-input" data-color-key="day" type="text" maxlength="7" spellcheck="false" aria-label="주간 배경색" />
+                <label><input id="shiftTransparentDay" data-transparent-key="day" type="checkbox" /> 투명</label>
               </div>
               <div class="shift-color-row">
                 <span class="shift-color-preview" data-shift-preview="night">야</span>
-                <input id="shiftColorNight" class="hex-input" type="text" maxlength="7" spellcheck="false" aria-label="야간 배경색" />
-                <label><input id="shiftTransparentNight" type="checkbox" /> 투명</label>
+                <input id="shiftColorNight" class="hex-input" data-color-key="night" type="text" maxlength="7" spellcheck="false" aria-label="야간 배경색" />
+                <label><input id="shiftTransparentNight" data-transparent-key="night" type="checkbox" /> 투명</label>
               </div>
               <div class="shift-color-row">
                 <span class="shift-color-preview" data-shift-preview="off_night">비</span>
-                <input id="shiftColorOffNight" class="hex-input" type="text" maxlength="7" spellcheck="false" aria-label="비번 배경색" />
-                <label><input id="shiftTransparentOffNight" type="checkbox" /> 투명</label>
+                <input id="shiftColorOffNight" class="hex-input" data-color-key="off_night" type="text" maxlength="7" spellcheck="false" aria-label="비번 배경색" />
+                <label><input id="shiftTransparentOffNight" data-transparent-key="off_night" type="checkbox" /> 투명</label>
               </div>
               <div class="shift-color-row">
                 <span class="shift-color-preview" data-shift-preview="off">휴</span>
-                <input id="shiftColorOff" class="hex-input" type="text" maxlength="7" spellcheck="false" aria-label="휴무 배경색" />
-                <label><input id="shiftTransparentOff" type="checkbox" /> 투명</label>
+                <input id="shiftColorOff" class="hex-input" data-color-key="off" type="text" maxlength="7" spellcheck="false" aria-label="휴무 배경색" />
+                <label><input id="shiftTransparentOff" data-transparent-key="off" type="checkbox" /> 투명</label>
               </div>
               <div class="shift-color-row">
                 <span class="shift-color-preview" data-shift-preview="leave">연</span>
-                <input id="shiftColorLeave" class="hex-input" type="text" maxlength="7" spellcheck="false" aria-label="연가 배경색" />
-                <label><input id="shiftTransparentLeave" type="checkbox" /> 투명</label>
+                <input id="shiftColorLeave" class="hex-input" data-color-key="leave" type="text" maxlength="7" spellcheck="false" aria-label="연가 배경색" />
+                <label><input id="shiftTransparentLeave" data-transparent-key="leave" type="checkbox" /> 투명</label>
               </div>
-              <div class="shift-color-row">
-                <span class="shift-color-preview" data-shift-preview="custom">기타</span>
-                <input id="shiftColorCustom" class="hex-input" type="text" maxlength="7" spellcheck="false" aria-label="기타 근무 배경색" />
-                <label><input id="shiftTransparentCustom" type="checkbox" /> 투명</label>
-              </div>
+              <div id="customShiftColorList" class="custom-shift-color-list"></div>
             </div>
           </div>
         </section>
@@ -234,6 +231,7 @@
             <h2>입력표</h2>
             <p id="statusLine">준비 중</p>
           </div>
+          <div id="paintToolbar" class="paint-toolbar" aria-label="빠른 연속 입력 도구"></div>
           <div class="toolbar-actions">
             <button id="solveBtn" class="primary" type="button">근무표 생성</button>
             <button id="resetInputBtn" type="button">입력 초기화</button>
@@ -324,6 +322,6 @@
       </form>
     </dialog>
 
-    <script src="/web/app.js?v=20260513-template-help-text"></script>
+    <script src="/web/app.js?v=20260520-all-updates"></script>
   </body>
 </html>

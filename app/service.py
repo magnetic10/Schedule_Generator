@@ -5,6 +5,7 @@ import datetime
 import math
 import os
 import re
+import threading
 from dataclasses import replace
 from pathlib import Path
 from typing import Iterable
@@ -91,20 +92,21 @@ def build_month_info(year: int, month: int) -> MonthInfo:
 
     days_in_month = calendar.monthrange(year, month)[1]
     kr_holidays = holidays.KR(years=year)
-    workday_count = 0
-
+    workdays: list[int] = []
+    holiday_days: list[int] = []
     for day in range(1, days_in_month + 1):
         current = datetime.date(year, month, day)
-        if current.weekday() < 5 and current not in kr_holidays:
-            workday_count += 1
-
+        is_hol = current in kr_holidays
+        if is_hol:
+            holiday_days.append(day)
+        if current.weekday() < 5 and not is_hol:
+            workdays.append(day)
+    workday_count = len(workdays)
     return MonthInfo(
-        year=year,
-        month=month,
-        days_in_month=days_in_month,
-        workday_count=workday_count,
+        year=year, month=month, days_in_month=days_in_month, workday_count=workday_count,
         default_target_hours=workday_count * 8,
         label=f"{year}년 {month}월 | 총 {days_in_month}일 | 평일 {workday_count}일",
+        workdays=workdays, holiday_days=holiday_days,
     )
 
 
@@ -353,7 +355,7 @@ def _public_template_info(info: dict) -> dict[str, object]:
     return {key: info.get(key) for key in TEMPLATE_INFO_KEYS}
 
 
-def solve_request(req: ScheduleRequest) -> ScheduleResult:
+def solve_request(req: ScheduleRequest, cancel_event: threading.Event | None = None) -> ScheduleResult:
     days_in_month = calendar.monthrange(req.year, req.month)[1]
     _validate_pre_solver_conditions(req, days_in_month)
     workers = build_workers(req.workers, days_in_month)
@@ -363,6 +365,7 @@ def solve_request(req: ScheduleRequest) -> ScheduleResult:
         days_in_month,
         cfg,
         random_seed=req.random_seed,
+        cancel_event=cancel_event,
     )
 
     return _schedule_result_from_solver(
@@ -374,7 +377,7 @@ def solve_request(req: ScheduleRequest) -> ScheduleResult:
     )
 
 
-def repair_request(req: ScheduleRepairRequest) -> ScheduleResult:
+def repair_request(req: ScheduleRepairRequest, cancel_event: threading.Event | None = None) -> ScheduleResult:
     days_in_month = calendar.monthrange(req.request.year, req.request.month)[1]
     _validate_pre_solver_conditions(req.request, days_in_month)
     _validate_repair_shape(req, days_in_month)
@@ -394,6 +397,7 @@ def repair_request(req: ScheduleRepairRequest) -> ScheduleResult:
         baseline_schedule=baseline_schedule,
         locked_assignments=locked_assignments,
         random_seed=req.request.random_seed,
+        cancel_event=cancel_event,
     )
 
     return _schedule_result_from_solver(
@@ -446,7 +450,8 @@ def _schedule_result_from_solver(
         double_night_cycle_days=list(solver_info.get("double_night_cycle_days", [])),
         double_night_cycle_used=bool(solver_info.get("double_night_cycle_used", False)),
         long_off_streak_fallback_used=bool(solver_info.get("long_off_streak_fallback_used", False)),
-        long_off_streaks=_find_long_off_streaks(schedule, workers),
+        long_off_streaks=_find_long_off_streaks(schedule, workers, min_length=(req.settings.max_consecutive_rest if req.settings.use_advanced_settings else 4) + 1),
+        long_off_streak_threshold=(req.settings.max_consecutive_rest if req.settings.use_advanced_settings else 4) + 1,
         repair_changed_count=int(solver_info.get("repair_changed_count", 0) or 0),
         repair_changed_cells=list(solver_info.get("repair_changed_cells", [])),
     )
@@ -491,9 +496,9 @@ def _build_repair_locks(
         shift = _shift_input_to_solver_value(edit.shift, req.settings.special_shifts)
         dedicated_shift = _dedicated_shift_from_input(worker)
         allow_forced_override = _allow_user_forced_rule_violations(req.settings)
-        if not allow_forced_override and dedicated_shift == "day" and shift in (SHIFT_NIGHT, SHIFT_OFF_NIGHT):
+        if not allow_forced_override and dedicated_shift == "day" and shift == SHIFT_NIGHT:
             raise SchedulerError(
-                f"{display_worker_name(worker.name, worker_index)}: 주간 전담 근무자는 {day_number}일을 야간/비번으로 부분 편집할 수 없습니다."
+                f"{display_worker_name(worker.name, worker_index)}: 주간 전담 근무자는 {day_number}일을 야간으로 부분 편집할 수 없습니다."
             )
         if not allow_forced_override and dedicated_shift == "night" and shift == SHIFT_DAY:
             raise SchedulerError(
@@ -548,7 +553,7 @@ def _normalize_result_shift(value: int | str) -> int | str:
     return token
 
 
-def _find_long_off_streaks(schedule: list[list[int | str]], workers: list[Worker]) -> list[dict[str, object]]:
+def _find_long_off_streaks(schedule: list[list[int | str]], workers: list[Worker], min_length: int = 5) -> list[dict[str, object]]:
     streaks: list[dict[str, object]] = []
     rest_values = {SHIFT_OFF, SHIFT_LEAVE}
     for worker_index, row in enumerate(schedule):
@@ -567,7 +572,7 @@ def _find_long_off_streaks(schedule: list[list[int | str]], workers: list[Worker
             if start is not None:
                 end = day_index - 1
                 length = end - start + 1
-                if length >= 5:
+                if length >= min_length:
                     fixed_days = [day + 1 for day in range(start, end + 1) if day in fixed_rest_days]
                     fixed_leave_day_numbers = [
                         day + 1 for day in range(start, end + 1) if day in fixed_leave_days
@@ -594,7 +599,7 @@ def build_leave_need_guide(req: ScheduleRequest) -> LeaveNeedGuide:
     days_in_month = calendar.monthrange(req.year, req.month)[1]
     _validate_pre_solver_conditions(req, days_in_month)
     total_target_hours = _total_target_hours(req.workers)
-    leave_credit_hours, special_credit_hours = _non_to_credit_hours(req)
+    leave_credit_hours, special_credit_hours = _non_to_credit_hours(req, days_in_month)
     non_to_credit_hours = leave_credit_hours + special_credit_hours
     remaining_regular_target_hours = max(0, total_target_hours - non_to_credit_hours)
     max_regular_capacity_hours = _max_regular_capacity_hours(req.settings, days_in_month)
@@ -779,7 +784,8 @@ def _worker_max_credit_hours(
 
 
 def _validate_consecutive_day_work_limits(req: ScheduleRequest, days_in_month: int) -> None:
-    max_allowed = max(1, min(days_in_month, int(req.settings.max_consecutive_day or 5)))
+    effective_max_day = req.settings.max_consecutive_day if req.settings.use_advanced_settings else 5
+    max_allowed = max(1, min(days_in_month, int(effective_max_day or 5)))
     allow_forced_override = _allow_user_forced_rule_violations(req.settings)
     for index, worker in enumerate(req.workers):
         day_work_days = _implied_day_work_days(worker, days_in_month, req.settings)
@@ -1155,14 +1161,16 @@ def _total_target_hours(worker_inputs: Iterable[WorkerInput]) -> int:
     return total
 
 
-def _non_to_credit_hours(req: ScheduleRequest) -> tuple[int, int]:
+def _non_to_credit_hours(req: ScheduleRequest, days_in_month: int | None = None) -> tuple[int, int]:
+    days_limit = days_in_month or calendar.monthrange(req.year, req.month)[1]
     leave_credit_hours = 0
     special_credit_hours = 0
     special_shifts = req.settings.special_shifts
 
     for worker in req.workers:
         for day_number, shift in worker.fixed_shifts.items():
-            int(day_number)  # Validate that the key is numeric enough for downstream use.
+            if not _is_worker_active_input_on_day(worker, int(day_number), days_limit):
+                continue
             if shift == "leave":
                 leave_credit_hours += 8
             elif shift in FIXED_SHIFT_CODES:

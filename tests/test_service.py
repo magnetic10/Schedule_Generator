@@ -1105,7 +1105,7 @@ class ScheduleServiceTests(unittest.TestCase):
             )
 
         self.assertIn("주간 전담 근무자는", str(ctx.exception))
-        self.assertIn("야간/비번", str(ctx.exception))
+        self.assertIn("야간으로 부분 편집", str(ctx.exception))
 
     def test_night_dedicated_worker_cannot_receive_day(self) -> None:
         req = ScheduleRequest(

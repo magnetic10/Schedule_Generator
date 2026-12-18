@@ -30,13 +30,20 @@ const DEFAULT_ADVANCED_PENALTY_ORDER = [
 ];
 const DEFAULT_MAX_CONSECUTIVE_DAY = 5;
 const DEFAULT_MAX_CONSECUTIVE_REST = 4;
+const PAINT_ERASE_MODE = "__erase__";
+const DEFAULT_CUSTOM_SHIFT_COLOR = "#FFF1B8";
 const SHIFT_COLOR_TYPES = [
-  { key: "day", label: "주", id: "Day", cssVar: "--shift-day-bg", defaultColor: "#ddf5d1" },
-  { key: "night", label: "야", id: "Night", cssVar: "--shift-night-bg", defaultColor: "#ffe4c9" },
-  { key: "off_night", label: "비", id: "OffNight", cssVar: "--shift-off-night-bg", defaultColor: "#d4f2f0" },
-  { key: "off", label: "휴", id: "Off", cssVar: "--shift-off-bg", defaultColor: "#e2e6ff" },
-  { key: "leave", label: "연", id: "Leave", cssVar: "--shift-leave-bg", defaultColor: "#eadcfb" },
-  { key: "custom", label: "기타", id: "Custom", cssVar: "--shift-custom-bg", defaultColor: "#fff1b8" },
+  { key: "day", label: "주", id: "Day", cssVar: "--shift-day-bg", defaultColor: "#DDF5D1" },
+  { key: "night", label: "야", id: "Night", cssVar: "--shift-night-bg", defaultColor: "#FFE4C9" },
+  { key: "off_night", label: "비", id: "OffNight", cssVar: "--shift-off-night-bg", defaultColor: "#D4F2F0" },
+  { key: "off", label: "휴", id: "Off", cssVar: "--shift-off-bg", defaultColor: "#E2E6FF" },
+  { key: "leave", label: "연", id: "Leave", cssVar: "--shift-leave-bg", defaultColor: "#EADCFB" },
+];
+const PASTEL_PALETTE_COLORS = [
+  "#DDF5D1", "#FFE4C9", "#D4F2F0", "#E2E6FF", "#EADCFB", "#FFF1B8",
+  "#FFE3E3", "#FFD8E8", "#FFE8D6", "#FFF4CC", "#FDE68A", "#F3E8D2",
+  "#DCFCE7", "#D1FAE5", "#CCFBF1", "#E0F2FE", "#DBEAFE", "#E0E7FF",
+  "#EDE9FE", "#F3E8FF", "#FAE8FF", "#F1F5F9", "#E5E7EB", "#FFFFFF",
 ];
 const ADVANCED_PENALTY_ITEMS = [
   { key: "five_rest_streak", label: "n+1일 연속 휴/연", controlId: "penaltyRankFiveRest" },
@@ -49,7 +56,10 @@ const state = {
   year: null,
   month: null,
   daysInMonth: 0,
+  workdays: [],
+  defaultMonthTargetHours: 0,
   commonTargetHours: 0,
+  commonTargetManual: false,
   workers: [],
   settings: {},
   flags: {
@@ -61,6 +71,13 @@ const state = {
   },
   shiftColorSettings: defaultShiftColorSettings(),
   specialShifts: {},
+  editingSpecialCode: null,
+  activePaintMode: null,
+  isPaintDragging: false,
+  paintCursorBadge: null,
+  activeColorInput: null,
+  colorPopover: null,
+  conflictDiagnostics: null,
   uploadedTemplate: null,
   histories: [],
   selectedHistory: 0,
@@ -77,6 +94,7 @@ const state = {
   isSolving: false,
   solveAbortController: null,
   activeSolveTaskId: null,
+  activeSolveRequestId: null,
   isDownloading: false,
   sidebarCollapsed: false,
   activeHelpTarget: null,
@@ -119,6 +137,8 @@ function bindEvents() {
   $("commonTargetInput").addEventListener("change", () => {
     markDirty();
     state.commonTargetHours = toInt($("commonTargetInput").value, state.commonTargetHours);
+    state.commonTargetManual = true;
+    refreshAllAutoTargetInputs();
     scheduleGuideRefresh();
   });
 
@@ -138,10 +158,14 @@ function bindEvents() {
     $(id).addEventListener("change", () => handleConditionToggleChange(id));
   }
 
-  for (const item of SHIFT_COLOR_TYPES) {
-    $(`shiftColor${item.id}`).addEventListener("change", () => handleShiftColorSettingChange(true));
-    $(`shiftTransparent${item.id}`).addEventListener("change", () => handleShiftColorSettingChange(true));
-  }
+  const colorPanel = $("shiftColorDetailPanel");
+  colorPanel.addEventListener("focusin", handleColorInputFocus);
+  colorPanel.addEventListener("click", handleColorInputFocus);
+  colorPanel.addEventListener("input", handleShiftColorLiveInput);
+  colorPanel.addEventListener("change", () => handleShiftColorSettingChange(true));
+  document.addEventListener("mousedown", handleColorPopoverOutsideMouseDown);
+  document.addEventListener("scroll", positionActiveColorPopover, true);
+  window.addEventListener("resize", positionActiveColorPopover);
 
   document.querySelectorAll("[data-stepper-target]").forEach((button) => {
     button.addEventListener("click", handleSidebarNumberStepperClick);
@@ -185,6 +209,7 @@ function bindEvents() {
   $("templateFile").addEventListener("change", uploadTemplate);
   $("removeUploadBtn").addEventListener("click", removeUpload);
   $("addSpecialBtn").addEventListener("click", addSpecialShift);
+  $("cancelSpecialEditBtn").addEventListener("click", resetSpecialShiftForm);
   $("solveBtn").addEventListener("click", () => solveSchedule(false));
   $("rerollBtn").addEventListener("click", () => solveSchedule(true));
   $("solveCancelBtn").addEventListener("click", () => cancelActiveSolve());
@@ -212,6 +237,12 @@ function bindEvents() {
   $("inputTableWrap").addEventListener("input", handleTableChange);
   $("inputTableWrap").addEventListener("click", handleInputTableClick);
   $("inputTableWrap").addEventListener("keydown", handleInputTableKeydown);
+  $("inputTableWrap").addEventListener("mousedown", handleInputTableMouseDown);
+  $("inputTableWrap").addEventListener("mouseover", handleInputTableMouseOver);
+  document.addEventListener("mouseup", () => { state.isPaintDragging = false; });
+  document.addEventListener("mousemove", handlePaintCursorMove);
+  document.addEventListener("mouseleave", hidePaintCursorBadge);
+  document.addEventListener("keydown", (e) => { if (e.key === "Escape") { if (state.activeColorInput) closeColorPopover(); if (state.activePaintMode !== null) setPaintMode(null); } });
   $("resultTableWrap").addEventListener("change", handleResultTableChange);
   document.addEventListener("mouseover", handleHelpEnter);
   document.addEventListener("focusin", handleHelpEnter);
@@ -262,6 +293,8 @@ function handleConditionToggleChange(id) {
     syncShiftColorControls();
     updateShiftColorStyleVars();
     updateRenderedShiftColors();
+    renderPaintToolbar();
+    updatePaintCursorBadgeAppearance();
   }
 
   if (id === "useAdvancedSettings") {
@@ -286,6 +319,8 @@ function handleShiftColorSettingChange(validateInvalid = false) {
   syncShiftColorControls();
   updateShiftColorStyleVars();
   updateRenderedShiftColors();
+  renderPaintToolbar();
+  updatePaintCursorBadgeAppearance();
 }
 
 function handleSidebarNumberStepperClick(event) {
@@ -319,6 +354,7 @@ function handleSidebarNumberStepperClick(event) {
 function markDirty() {
   if (!state.isReady) return;
   state.hasUnsavedChanges = true;
+  if (state.conflictDiagnostics) clearConflictDiagnostics();
 }
 
 function handleBeforeUnload(event) {
@@ -327,29 +363,49 @@ function handleBeforeUnload(event) {
   event.returnValue = "";
 }
 
+function applyMonthInfo(info) {
+  state.year = Number(info.year);
+  state.month = Number(info.month);
+  state.daysInMonth = Number(info.days_in_month);
+  state.workdays = Array.isArray(info.workdays) ? info.workdays.map(Number) : [];
+  state.defaultMonthTargetHours = Number(info.default_target_hours ?? 0);
+}
+
+function clampWorkPeriodsToMonth() {
+  for (const w of state.workers) {
+    const s = Number.isInteger(w.start_day) ? clamp(w.start_day, 1, state.daysInMonth) : 1;
+    w.start_day = s;
+    if (Number.isInteger(w.end_day)) w.end_day = clamp(w.end_day, s, state.daysInMonth);
+  }
+}
+
 async function handleMonthChange() {
+  if (state.repairEditing) {
+    $("yearInput").value = state.year;
+    $("monthInput").value = state.month;
+    showTopToast("부분 편집 중에는 연도/월을 변경할 수 없습니다.", "warning", 3500);
+    return;
+  }
   markDirty();
-  const year = toInt($("yearInput").value, state.year);
-  const month = toInt($("monthInput").value, state.month);
-  const info = await requestJson(`/api/month-info?year=${year}&month=${month}`);
-  state.year = info.year;
-  state.month = info.month;
-  state.daysInMonth = info.days_in_month;
+  const info = await requestJson(`/api/month-info?year=${toInt($("yearInput").value, state.year)}&month=${toInt($("monthInput").value, state.month)}`);
+  applyMonthInfo(info);
   state.commonTargetHours = info.default_target_hours;
+  state.commonTargetManual = false;
   $("commonTargetInput").value = state.commonTargetHours;
+  clampWorkPeriodsToMonth();
   trimFixedShiftsToMonth();
+  if (state.flags.useWorkPeriod) trimFixedShiftsToWorkPeriods();
   renderAll();
   refreshGuide();
 }
 
 function applyDefaults(defaults) {
-  const info = defaults.month_info;
-  state.year = info.year;
-  state.month = info.month;
-  state.daysInMonth = info.days_in_month;
+  applyMonthInfo(defaults.month_info);
   state.commonTargetHours = defaults.common_target_hours;
+  state.commonTargetManual = false;
   state.settings = { ...defaults.settings };
   state.specialShifts = { ...state.settings.special_shifts };
+  state.editingSpecialCode = null;
   state.flags.useIndividualTargets = Boolean(defaults.use_individual_targets);
   state.flags.useDayOnly = Boolean(defaults.use_day_only);
   state.flags.useWorkPeriod = Boolean(defaults.use_work_period);
@@ -446,45 +502,26 @@ function resetAdvancedSettingsControlsToDefaults() {
 }
 
 function defaultShiftColorSettings() {
-  return Object.fromEntries(
-    SHIFT_COLOR_TYPES.map((item) => [
-      item.key,
-      { color: item.defaultColor, transparent: false },
-    ]),
-  );
-}
-
-function collectShiftColorSettings(validateInvalid = false) {
-  const current = normalizeShiftColorSettings(state.shiftColorSettings);
-  const settings = {};
-  const invalid = [];
-  const useCustom = $("useCustomShiftColors")?.checked ?? state.flags.useCustomShiftColors;
-  for (const item of SHIFT_COLOR_TYPES) {
-    const colorInput = $(`shiftColor${item.id}`);
-    const transparentInput = $(`shiftTransparent${item.id}`);
-    const rawColor = String(colorInput?.value || "").trim();
-    const normalizedColor = normalizeHexColor(rawColor);
-    if (rawColor && !normalizedColor && validateInvalid) {
-      invalid.push(item.key);
-      if (colorInput) colorInput.value = current[item.key].color;
-    }
-    settings[item.key] = {
-      color: normalizedColor || current[item.key].color || item.defaultColor,
-      transparent: useCustom && Boolean(transparentInput?.checked),
-    };
-  }
-  return { settings: normalizeShiftColorSettings(settings), invalid };
+  const settings = { custom: { color: DEFAULT_CUSTOM_SHIFT_COLOR, transparent: false }, customByCode: {} };
+  for (const item of SHIFT_COLOR_TYPES) settings[item.key] = { color: item.defaultColor, transparent: false };
+  return settings;
 }
 
 function normalizeShiftColorSettings(settings = {}) {
   const defaults = defaultShiftColorSettings();
-  const normalized = {};
+  const fbColor = normalizeHexColor(settings?.custom?.color) || DEFAULT_CUSTOM_SHIFT_COLOR;
+  const normalized = { custom: { color: fbColor, transparent: Boolean(settings?.custom?.transparent) }, customByCode: {} };
   for (const item of SHIFT_COLOR_TYPES) {
-    const value = settings?.[item.key] || {};
-    normalized[item.key] = {
-      color: normalizeHexColor(value.color) || defaults[item.key].color,
-      transparent: Boolean(value.transparent),
-    };
+    const v = settings?.[item.key] || {};
+    normalized[item.key] = { color: normalizeHexColor(v.color) || defaults[item.key].color, transparent: Boolean(v.transparent) };
+  }
+  for (const [code, v] of Object.entries(settings?.customByCode || {})) {
+    const token = String(code || "").trim();
+    if (token) normalized.customByCode[token] = { color: normalizeHexColor(v?.color) || fbColor, transparent: Boolean(v?.transparent) };
+  }
+  const specialCodes = typeof state !== "undefined" && state?.specialShifts ? Object.keys(state.specialShifts) : [];
+  for (const code of specialCodes) {
+    if (!normalized.customByCode[code]) normalized.customByCode[code] = { color: fbColor, transparent: false };
   }
   return normalized;
 }
@@ -496,49 +533,91 @@ function normalizeHexColor(value) {
   return /^#[0-9a-fA-F]{6}$/.test(withHash) ? withHash.toUpperCase() : "";
 }
 
+function customShiftBackground(code) {
+  const settings = normalizeShiftColorSettings(state.shiftColorSettings);
+  if (!state.flags.useCustomShiftColors) return DEFAULT_CUSTOM_SHIFT_COLOR;
+  const entry = (code && settings.customByCode?.[code]) || settings.custom;
+  if (entry?.transparent) return "transparent";
+  return normalizeHexColor(entry?.color) || DEFAULT_CUSTOM_SHIFT_COLOR;
+}
+
+function customShiftInlineStyle(code) {
+  if (!state.flags.showShiftColors || !code || code in SHIFT_LABELS) return "";
+  return `background-color:${customShiftBackground(code)};`;
+}
+
+function renderCustomShiftColorRows() {
+  const container = $("customShiftColorList");
+  if (!container) return;
+  const codes = Object.keys(state.specialShifts);
+  const settings = normalizeShiftColorSettings(state.shiftColorSettings);
+  state.shiftColorSettings = settings;
+  const enabled = state.flags.showShiftColors && state.flags.useCustomShiftColors;
+  if (codes.length === 0) {
+    container.innerHTML = `<div class="shift-color-row is-disabled"><span class="shift-color-preview">기타</span><input class="hex-input" type="text" value="" placeholder="기타 근무 없음" disabled aria-label="기타 근무 배경색 비활성화" /><label><input type="checkbox" disabled /> 투명</label></div>`;
+    return;
+  }
+  container.innerHTML = codes.map((code) => {
+    const entry = settings.customByCode[code] || { color: DEFAULT_CUSTOM_SHIFT_COLOR, transparent: false };
+    const bg = state.flags.showShiftColors ? customShiftBackground(code) : "transparent";
+    return `<div class="shift-color-row"><span class="shift-color-preview" data-shift-custom-preview="${escapeHtml(code)}" style="background:${escapeHtml(bg)}">${escapeHtml(code)}</span><input class="hex-input" data-custom-color-code="${escapeHtml(code)}" type="text" maxlength="7" spellcheck="false" value="${escapeHtml(entry.color)}" aria-label="${escapeHtml(code)} 배경색" ${!enabled || entry.transparent ? "disabled" : ""} /><label><input data-custom-transparent-code="${escapeHtml(code)}" type="checkbox" ${entry.transparent ? "checked" : ""} ${!enabled ? "disabled" : ""} /> 투명</label></div>`;
+  }).join("");
+}
+
+function collectShiftColorSettings(validateInvalid = false) {
+  const current = normalizeShiftColorSettings(state.shiftColorSettings);
+  const settings = { custom: { ...current.custom }, customByCode: { ...current.customByCode } };
+  const invalid = [];
+  const useCustom = $("useCustomShiftColors")?.checked ?? state.flags.useCustomShiftColors;
+  for (const item of SHIFT_COLOR_TYPES) {
+    const cIn = $(`shiftColor${item.id}`), tIn = $(`shiftTransparent${item.id}`);
+    const raw = String(cIn?.value || "").trim(), norm = normalizeHexColor(raw);
+    if (raw && !norm && validateInvalid) { invalid.push(item.key); if (cIn) cIn.value = current[item.key].color; }
+    settings[item.key] = { color: norm || current[item.key].color || item.defaultColor, transparent: useCustom && Boolean(tIn?.checked) };
+  }
+  for (const code of Object.keys(state.specialShifts)) {
+    const cIn = $("customShiftColorList")?.querySelector(`input[data-custom-color-code="${CSS.escape(code)}"]`);
+    const tIn = $("customShiftColorList")?.querySelector(`input[data-custom-transparent-code="${CSS.escape(code)}"]`);
+    const prev = current.customByCode[code] || { color: DEFAULT_CUSTOM_SHIFT_COLOR, transparent: false };
+    const raw = cIn ? String(cIn.value || "").trim() : prev.color, norm = normalizeHexColor(raw);
+    if (cIn && raw && !norm && validateInvalid) { invalid.push(code); cIn.value = prev.color; }
+    settings.customByCode[code] = { color: norm || prev.color || DEFAULT_CUSTOM_SHIFT_COLOR, transparent: useCustom && Boolean(tIn?.checked) };
+  }
+  return { settings: normalizeShiftColorSettings(settings), invalid };
+}
+
 function syncShiftColorControls() {
   const settings = normalizeShiftColorSettings(state.shiftColorSettings);
   state.shiftColorSettings = settings;
-  const optionsPanel = $("shiftColorOptions");
-  if (optionsPanel) optionsPanel.classList.toggle("hidden", !state.flags.showShiftColors);
-  const detailPanel = $("shiftColorDetailPanel");
-  if (detailPanel) detailPanel.classList.toggle("hidden", !state.flags.showShiftColors || !state.flags.useCustomShiftColors);
+  $("shiftColorOptions")?.classList.toggle("hidden", !state.flags.showShiftColors);
+  $("shiftColorDetailPanel")?.classList.toggle("hidden", !state.flags.showShiftColors || !state.flags.useCustomShiftColors);
+  if (!state.flags.showShiftColors || !state.flags.useCustomShiftColors) closeColorPopover();
   for (const item of SHIFT_COLOR_TYPES) {
-    const colorInput = $(`shiftColor${item.id}`);
-    const transparentInput = $(`shiftTransparent${item.id}`);
-    const preview = document.querySelector(`[data-shift-preview="${item.key}"]`);
-    if (colorInput) {
-      colorInput.value = settings[item.key].color;
-      colorInput.disabled = !state.flags.showShiftColors || !state.flags.useCustomShiftColors || settings[item.key].transparent;
-    }
-    if (transparentInput) {
-      transparentInput.checked = Boolean(settings[item.key].transparent);
-      transparentInput.disabled = !state.flags.showShiftColors || !state.flags.useCustomShiftColors;
-    }
-    if (preview) {
-      preview.style.background = state.flags.showShiftColors
-        ? shiftBackgroundForItem(item, settings[item.key])
-        : "transparent";
-    }
+    const cIn = $(`shiftColor${item.id}`), tIn = $(`shiftTransparent${item.id}`);
+    const prev = document.querySelector(`[data-shift-preview="${item.key}"]`);
+    if (cIn) { cIn.value = settings[item.key].color; cIn.disabled = !state.flags.showShiftColors || !state.flags.useCustomShiftColors || settings[item.key].transparent; }
+    if (tIn) { tIn.checked = Boolean(settings[item.key].transparent); tIn.disabled = !state.flags.showShiftColors || !state.flags.useCustomShiftColors; }
+    if (prev) prev.style.background = state.flags.showShiftColors ? shiftBackgroundForItem(item, settings[item.key]) : "transparent";
   }
+  renderCustomShiftColorRows();
 }
 
 function resetShiftTransparentControls() {
   const settings = normalizeShiftColorSettings(state.shiftColorSettings);
   for (const item of SHIFT_COLOR_TYPES) {
     settings[item.key].transparent = false;
-    const transparentInput = $(`shiftTransparent${item.id}`);
-    if (transparentInput) transparentInput.checked = false;
+    const tIn = $(`shiftTransparent${item.id}`);
+    if (tIn) tIn.checked = false;
   }
+  for (const code of Object.keys(settings.customByCode)) settings.customByCode[code].transparent = false;
   state.shiftColorSettings = settings;
 }
 
 function updateShiftColorStyleVars() {
   const root = document.documentElement;
   const settings = normalizeShiftColorSettings(state.shiftColorSettings);
-  for (const item of SHIFT_COLOR_TYPES) {
-    root.style.setProperty(item.cssVar, shiftBackgroundForItem(item, settings[item.key]));
-  }
+  for (const item of SHIFT_COLOR_TYPES) root.style.setProperty(item.cssVar, shiftBackgroundForItem(item, settings[item.key]));
+  root.style.setProperty("--shift-custom-bg", customShiftBackground(""));
 }
 
 function shiftBackgroundForItem(item, setting) {
@@ -601,6 +680,7 @@ function renderAll() {
   $("monthLabel").textContent = `${state.year}년 ${state.month}월 | 총 ${state.daysInMonth}일`;
   renderUploadInfo();
   renderSpecialList();
+  renderPaintToolbar();
   renderInputTable();
   renderHistory();
   renderResult();
@@ -622,20 +702,84 @@ function renderSpecialList() {
   list.innerHTML = "";
   for (const [code, hours] of Object.entries(state.specialShifts)) {
     const item = document.createElement("span");
-    item.className = "special-item";
-    item.innerHTML = `<strong>${escapeHtml(code)}</strong> ${hours}h <button type="button" title="삭제" data-special-delete="${escapeHtml(code)}">×</button>`;
+    item.className = `special-item${state.editingSpecialCode === code ? " editing" : ""}`;
+    item.innerHTML = `<strong>${escapeHtml(code)}</strong> ${hours}h <button type="button" class="special-edit-btn" title="수정" data-special-edit="${escapeHtml(code)}">수정</button><button type="button" class="special-delete-btn" title="삭제" data-special-delete="${escapeHtml(code)}">×</button>`;
     list.appendChild(item);
   }
-  list.querySelectorAll("[data-special-delete]").forEach((button) => {
-    button.addEventListener("click", () => {
-      markDirty();
-      delete state.specialShifts[button.dataset.specialDelete];
-      collectSidebar();
-      renderSpecialList();
-      renderInputTable();
-      scheduleGuideRefresh();
-    });
-  });
+  list.querySelectorAll("[data-special-edit]").forEach((b) => b.addEventListener("click", () => startEditSpecialShift(b.dataset.specialEdit)));
+  list.querySelectorAll("[data-special-delete]").forEach((b) => b.addEventListener("click", () => deleteSpecialShift(b.dataset.specialDelete)));
+  renderPaintToolbar();
+}
+
+function startEditSpecialShift(code) {
+  if (!(code in state.specialShifts)) return;
+  state.editingSpecialCode = code;
+  $("specialCodeInput").value = code;
+  $("specialHoursInput").value = String(state.specialShifts[code]);
+  $("addSpecialBtn").textContent = "저장";
+  $("cancelSpecialEditBtn").classList.remove("hidden");
+  $("specialForm")?.classList.add("editing");
+  renderSpecialList();
+  $("specialHoursInput").focus();
+  $("specialHoursInput").select();
+}
+
+function resetSpecialShiftForm() {
+  state.editingSpecialCode = null;
+  $("specialCodeInput").value = "";
+  $("specialHoursInput").value = "";
+  $("addSpecialBtn").textContent = "추가";
+  $("cancelSpecialEditBtn").classList.add("hidden");
+  $("specialForm")?.classList.remove("editing");
+  renderSpecialList();
+}
+
+function deleteSpecialShift(code) {
+  if (!(code in state.specialShifts)) return;
+  markDirty();
+  delete state.specialShifts[code];
+  delete state.shiftColorSettings?.customByCode?.[code];
+  removeSpecialShiftReferences(code);
+  if (state.activePaintMode === code) setPaintMode(null);
+  if (state.editingSpecialCode === code) resetSpecialShiftForm(); else renderSpecialList();
+  collectSidebar();
+  syncShiftColorControls();
+  renderInputTable();
+  if (state.repairEditing) renderResult();
+  scheduleGuideRefresh();
+}
+
+function renameSpecialShiftReferences(oldCode, newCode) {
+  for (const w of state.workers) {
+    if (!w.fixed_shifts) continue;
+    for (const [d, s] of Object.entries(w.fixed_shifts)) if (s === oldCode) w.fixed_shifts[d] = newCode;
+  }
+  if (state.repairEditing && state.repairDraftResult) {
+    for (const e of Object.values(state.repairEdits)) {
+      if (e.shift === oldCode) {
+        e.shift = newCode;
+        state.repairDraftResult.rows[e.worker_index].raw_days[e.day - 1] = newCode;
+        state.repairDraftResult.rows[e.worker_index].days[e.day - 1] = newCode;
+      }
+    }
+  }
+}
+
+function removeSpecialShiftReferences(targetCode) {
+  for (const w of state.workers) {
+    if (!w.fixed_shifts) continue;
+    for (const [d, s] of Object.entries(w.fixed_shifts)) if (s === targetCode) delete w.fixed_shifts[d];
+  }
+  if (state.repairEditing && state.repairDraftResult && state.repairBaseResult) {
+    for (const [k, e] of Object.entries(state.repairEdits)) {
+      if (e.shift === targetCode) {
+        const baseRaw = state.repairBaseResult.rows[e.worker_index].raw_days[e.day - 1];
+        state.repairDraftResult.rows[e.worker_index].raw_days[e.day - 1] = baseRaw;
+        state.repairDraftResult.rows[e.worker_index].days[e.day - 1] = displayShiftValue(baseRaw);
+        delete state.repairEdits[k];
+      }
+    }
+  }
 }
 
 function renderInputTable() {
@@ -655,7 +799,7 @@ function renderInputTable() {
   const head = [
     `<th class="row-index-head row-index-sticky"></th>`,
     ...metaColumns.map((col, index) => `<th class="${index === 0 ? "name-sticky" : ""} meta-head meta-head-${col.key}">${col.label}</th>`),
-    ...range(1, state.daysInMonth).map((day) => `<th class="date-head">${day}</th>`),
+    ...range(1, state.daysInMonth).map((day) => `<th class="date-head" data-day="${day}">${day}</th>`),
   ].join("");
 
   const body = state.workers
@@ -675,6 +819,9 @@ function renderInputTable() {
     .join("");
 
   wrap.innerHTML = `<table class="schedule-table"><thead><tr>${head}</tr></thead><tbody>${body}</tbody></table>`;
+  wrap.classList.toggle("paint-mode-active", state.activePaintMode !== null);
+  syncRepairLockControls();
+  if (state.conflictDiagnostics) applyConflictHighlights();
 }
 
 function renderRowIndexControl(rowIndex) {
@@ -707,7 +854,8 @@ function renderMetaControl(worker, rowIndex, key) {
     </select>`;
   }
   if (key === "target_hours") {
-    return `<input ${attr} type="number" min="0" step="8" value="${worker.target_hours ?? state.commonTargetHours}" />`;
+    const autoAttr = isAutoPeriodTargetActive(worker) ? ' data-auto-target="true" title="근무 기간(주말·공휴일 제외) 기준 자동 계산값"' : "";
+    return `<input ${attr} type="number" min="0" step="8" value="${effectiveWorkerTargetHours(worker)}"${autoAttr} />`;
   }
   if (key === "start_day") {
     return `<input ${attr} type="number" min="1" max="${state.daysInMonth}" value="${worker.start_day ?? 1}" />`;
@@ -723,7 +871,8 @@ function renderShiftSelect(rowIndex, day, value, disabled = false) {
     .map((option) => `<option value="${escapeHtml(option.value)}" ${option.value === value ? "selected" : ""}>${escapeHtml(option.label)}</option>`)
     .join("");
   const disabledAttr = disabled ? ` disabled title="근무 기간 밖"` : "";
-  return `<select data-row="${rowIndex}" data-day="${day}" class="compact-select ${disabled ? "outside-period-select" : shiftClass(value)}"${disabledAttr}>${options}</select>`;
+  const styleAttr = !disabled && customShiftInlineStyle(value) ? ` style="${escapeHtml(customShiftInlineStyle(value))}"` : "";
+  return `<select data-row="${rowIndex}" data-day="${day}" class="compact-select ${disabled ? "outside-period-select" : shiftClass(value)}"${styleAttr}${disabledAttr}>${options}</select>`;
 }
 
 function shiftOptions() {
@@ -755,7 +904,7 @@ function isShiftAllowedForWorker(worker, shift) {
   if (!shift || !(shift in SHIFT_LABELS)) return true;
   if (state.settings.allow_user_forced_rule_violations) return true;
   const dedicatedShift = workerDedicatedShift(worker);
-  if (dedicatedShift === "day") return !["night", "off_night"].includes(shift);
+  if (dedicatedShift === "day") return shift !== "night";
   if (dedicatedShift === "night") return shift !== "day";
   return true;
 }
@@ -794,6 +943,7 @@ function handleTableChange(event) {
       delete worker.fixed_shifts[day];
     }
     target.className = `compact-select ${shiftClass(target.value)}`;
+    applyShiftColorClass(target, target.value);
     scheduleGuideRefresh();
     return;
   }
@@ -806,15 +956,16 @@ function handleTableChange(event) {
     setWorkerDedicatedShift(worker, target.value);
     pruneDedicatedFixedShifts(worker);
     renderInputTable();
-  } else if (["target_hours", "start_day", "end_day"].includes(field)) {
+  } else if (field === "target_hours") {
+    const parsed = optionalInt(target.value);
+    worker.target_hours = parsed;
+    if (parsed === null) refreshRowTargetInput(rowIndex);
+    else { delete target.dataset.autoTarget; target.removeAttribute("title"); }
+    if (event.type === "input") return;
+  } else if (["start_day", "end_day"].includes(field)) {
     worker[field] = optionalInt(target.value);
-    if (event.type === "input") {
-      return;
-    }
-    if (event.type === "change" && ["start_day", "end_day"].includes(field)) {
-      trimWorkerFixedShiftsToWorkPeriod(worker);
-      refreshWorkPeriodCells(rowIndex);
-    }
+    if (event.type === "input") return;
+    if (event.type === "change") { trimWorkerFixedShiftsToWorkPeriod(worker); refreshWorkPeriodCells(rowIndex); refreshRowTargetInput(rowIndex); }
   } else {
     worker[field] = target.value;
   }
@@ -983,13 +1134,31 @@ function addSpecialShift() {
     showMessage("기타 근무 인정시간을 확인해 주세요.", "error");
     return;
   }
-  markDirty();
-  state.specialShifts[code] = hours;
-  $("specialCodeInput").value = "";
-  $("specialHoursInput").value = "";
+  const editingCode = state.editingSpecialCode;
+  if (editingCode !== null) {
+    if (code !== editingCode && code in state.specialShifts) { showMessage("이미 등록된 기타 근무 약어입니다.", "error"); return; }
+    markDirty();
+    const updated = {};
+    for (const [ec, eh] of Object.entries(state.specialShifts)) updated[ec === editingCode ? code : ec] = ec === editingCode ? hours : eh;
+    state.specialShifts = updated;
+    if (code !== editingCode) {
+      if (state.shiftColorSettings?.customByCode?.[editingCode]) {
+        state.shiftColorSettings.customByCode[code] = state.shiftColorSettings.customByCode[editingCode];
+        delete state.shiftColorSettings.customByCode[editingCode];
+      }
+      renameSpecialShiftReferences(editingCode, code);
+      if (state.activePaintMode === editingCode) setPaintMode(code);
+    }
+  } else {
+    markDirty();
+    state.specialShifts[code] = hours;
+  }
+  clearMessage();
+  resetSpecialShiftForm();
   collectSidebar();
-  renderSpecialList();
+  syncShiftColorControls();
   renderInputTable();
+  if (state.repairEditing) renderResult();
   scheduleGuideRefresh();
 }
 
@@ -999,21 +1168,16 @@ async function solveSchedule(isReroll) {
   if (isReroll) state.randomSeed += 1;
   const payload = buildSchedulePayload();
   const progressTaskId = isReroll ? "resultSolve" : "solve";
-  const controller = new AbortController();
+  const controller = new AbortController(), requestId = createRequestId();
   let guideForToast = null;
-  state.solveAbortController = controller;
-  state.activeSolveTaskId = progressTaskId;
-  setSolveBusy(true);
-  startProgressTask(progressTaskId, isReroll ? "근무표 다시 생성 중" : "근무표 생성 중", 42000);
-  setStatus("계산 중");
-  clearMessage();
+  state.solveAbortController = controller; state.activeSolveTaskId = progressTaskId; state.activeSolveRequestId = requestId;
+  setSolveBusy(true); startProgressTask(progressTaskId, isReroll ? "근무표 다시 생성 중" : "근무표 생성 중", 42000); setStatus("계산 중"); clearConflictDiagnostics();
 
   try {
     const guideData = await requestJson("/api/leave-guide", { method: "POST", json: payload, signal: controller.signal });
     if (controller.signal.aborted) return;
-    guideForToast = guideData.guide;
-    renderGuide(guideData.guide);
-    const solveData = await requestJson("/api/solve", { method: "POST", json: payload, signal: controller.signal });
+    guideForToast = guideData.guide; renderGuide(guideData.guide);
+    const solveData = await requestJson("/api/solve", { method: "POST", json: { ...payload, request_id: requestId }, signal: controller.signal });
     if (controller.signal.aborted) return;
     if (!solveData.success) throw new Error(solveData.error || "생성에 실패했습니다.");
     completeProgressTask(progressTaskId, "생성 완료");
@@ -1036,17 +1200,12 @@ async function solveSchedule(isReroll) {
       return;
     }
     failProgressTask(progressTaskId, "생성 실패");
-    showTopToast(scheduleFailureToastMessage(error.message, guideForToast), "error", 7000, {
-      key: "solve-error",
-      clearOnGuideSuccess: true,
-    });
+    if (error.diagnostics) showConflictDiagnostics(error.diagnostics, error.message);
+    const toastMsg = error.diagnostics?.summary || scheduleFailureToastMessage(error.message, guideForToast);
+    showTopToast(toastMsg, "error", 5000, { key: "solve-error", clearOnGuideSuccess: true });
     setStatus("생성 실패");
   } finally {
-    if (state.solveAbortController === controller) {
-      state.solveAbortController = null;
-      state.activeSolveTaskId = null;
-      setSolveBusy(false);
-    }
+    if (state.solveAbortController === controller) { state.solveAbortController = null; state.activeSolveTaskId = null; state.activeSolveRequestId = null; setSolveBusy(false); }
   }
 }
 
@@ -1062,7 +1221,7 @@ function buildSchedulePayload() {
         end_day: state.flags.useWorkPeriod ? worker.end_day || state.daysInMonth : null,
         is_day_only: dedicatedShift === "day",
         dedicated_shift: dedicatedShift || null,
-        target_hours: state.flags.useIndividualTargets ? worker.target_hours ?? state.commonTargetHours : state.commonTargetHours,
+        target_hours: effectiveWorkerTargetHours(worker),
         preference: state.settings.use_preference ? worker.preference || null : null,
         prev_month_last_day_night: Boolean(worker.prev_month_last_day_night),
         fixed_shifts: buildFixedShiftsForPayload(worker),
@@ -1129,6 +1288,7 @@ function refreshWorkPeriodCells(rowIndex) {
       select.disabled = false;
       select.title = "";
       select.className = `compact-select ${shiftClass(select.value)}`;
+      applyShiftColorClass(select, select.value);
       cell?.classList.remove("outside-period-cell");
     }
   }
@@ -1154,6 +1314,8 @@ async function resetSettings(event) {
     json: {},
   });
   applyDefaults(data.defaults);
+  setPaintMode(null); resetSpecialShiftForm();
+  for (const w of state.workers) { if (!w.fixed_shifts) continue; for (const [d, s] of Object.entries(w.fixed_shifts)) if (!(s in SHIFT_LABELS) && !(s in state.specialShifts)) delete w.fixed_shifts[d]; }
   trimFixedShiftsToMonth();
   renderAll();
   refreshGuide();
@@ -1161,6 +1323,7 @@ async function resetSettings(event) {
 }
 
 function addWorker() {
+  if (state.repairEditing) return;
   markDirty();
   state.workers.push({
     name: "",
@@ -1178,6 +1341,7 @@ function addWorker() {
 }
 
 function removeWorkerAt(rowIndex) {
+  if (state.repairEditing) return;
   if (!Number.isInteger(rowIndex) || rowIndex < 0 || rowIndex >= state.workers.length) return;
   if (state.workers.length <= 1) return;
   markDirty();
@@ -1254,6 +1418,7 @@ function buildStateSnapshot() {
     month: state.month,
     commonTargetHours: state.commonTargetHours,
     common_target_hours: state.commonTargetHours,
+    commonTargetManual: Boolean(state.commonTargetManual),
     basic: {
       year: state.year,
       month: state.month,
@@ -1274,7 +1439,7 @@ function buildStateSnapshot() {
       end_day: state.flags.useWorkPeriod ? worker.end_day ?? state.daysInMonth : worker.end_day ?? null,
       is_day_only: workerDedicatedShift(worker) === "day",
       dedicated_shift: workerDedicatedShift(worker) || null,
-      target_hours: state.flags.useIndividualTargets ? worker.target_hours ?? state.commonTargetHours : worker.target_hours ?? null,
+      target_hours: worker.target_hours ?? null,
       preference: worker.preference || null,
       prev_month_last_day_night: Boolean(worker.prev_month_last_day_night),
       fixed_shifts: { ...(worker.fixed_shifts || {}) },
@@ -1313,7 +1478,9 @@ function collectInputTableState() {
     } else if (field === "dedicated_shift") {
       setWorkerDedicatedShift(worker, control.value);
       pruneDedicatedFixedShifts(worker);
-    } else if (["target_hours", "start_day", "end_day"].includes(field)) {
+    } else if (field === "target_hours") {
+      if (control.dataset.autoTarget !== "true") worker.target_hours = optionalInt(control.value);
+    } else if (["start_day", "end_day"].includes(field)) {
       worker[field] = optionalInt(control.value);
     } else {
       worker[field] = control.value;
@@ -1344,11 +1511,12 @@ function parseStateSnapshot(text) {
 }
 
 function applyStateSnapshot(snapshot, monthInfo) {
-  state.year = Number(monthInfo.year);
-  state.month = Number(monthInfo.month);
-  state.daysInMonth = Number(monthInfo.days_in_month);
+  applyMonthInfo(monthInfo);
   state.commonTargetHours = toInt(snapshotCommonTargetHours(snapshot), monthInfo.default_target_hours);
+  state.commonTargetManual = boolFrom(snapshot.commonTargetManual, state.commonTargetHours !== Number(monthInfo.default_target_hours));
   state.specialShifts = normalizeSpecialShifts(snapshot.specialShifts || snapshot.settings?.special_shifts || {});
+  state.editingSpecialCode = null;
+  setPaintMode(null);
   const options = snapshot.options || {};
   state.settings = normalizeSettings({ ...options, ...(snapshot.settings || snapshot.toSettings || {}) });
   state.flags = normalizeFlags(snapshot.flags || options || {}, options, state.settings);
@@ -1674,32 +1842,18 @@ function renderResultDayCell(rowIndex, day, raw, isRepairEditing, repairMarks = 
   const key = repairEditKey(rowIndex, day);
   const markClass = repairCellMarkClass(repairMarks, key);
   const markTitle = repairCellMarkTitle(repairMarks, key);
+  const styleAttr = customShiftInlineStyle(visualCode) ? ` style="${escapeHtml(customShiftInlineStyle(visualCode))}"` : "";
   const changedTitle = markTitle ? ` title="${escapeHtml(markTitle)}"` : "";
-  if (!isRepairEditing) {
-    return `<td ${shiftAttr}${changedTitle} class="result-day${markClass} ${colorClass}">${escapeHtml(display)}</td>`;
-  }
-
+  if (!isRepairEditing) return `<td ${shiftAttr}${changedTitle}${styleAttr} class="result-day${markClass} ${colorClass}">${escapeHtml(display)}</td>`;
   const locked = isResultCellInputFixed(rowIndex, day);
   const outsidePeriod = isOutsideWorkPeriod(state.workers[rowIndex] || {}, day);
   if (locked || outsidePeriod || display === "") {
-    const title = locked
-      ? "입력표에서 고정한 근무"
-      : outsidePeriod
-        ? "근무 기간 밖"
-        : "";
-    return `<td ${shiftAttr} class="result-day repair-locked-cell ${colorClass}" title="${escapeHtml(title)}">${escapeHtml(display)}</td>`;
+    const title = locked ? "입력표에서 고정한 근무" : outsidePeriod ? "근무 기간 밖" : "";
+    return `<td ${shiftAttr}${styleAttr} class="result-day repair-locked-cell ${colorClass}" title="${escapeHtml(title)}">${escapeHtml(display)}</td>`;
   }
-
-  const options = repairShiftOptions(rowIndex)
-    .filter((option) => option.value)
-    .map((option) => `<option value="${escapeHtml(option.value)}" ${option.value === code ? "selected" : ""}>${escapeHtml(option.label)}</option>`)
-    .join("");
+  const options = repairShiftOptions(rowIndex).filter((o) => o.value).map((o) => `<option value="${escapeHtml(o.value)}" ${o.value === code ? "selected" : ""}>${escapeHtml(o.label)}</option>`).join("");
   const edited = Boolean(state.repairEdits[key]);
-  const editedClass = edited ? " repair-edited-cell repair-current-user-cell" : "";
-  const editMarkClass = edited ? "" : markClass;
-  return `<td ${shiftAttr}${changedTitle} class="result-day repair-edit-cell${editedClass}${editMarkClass} ${colorClass}">
-    <select data-repair-row="${rowIndex}" data-repair-day="${day}" class="compact-select ${colorClass}">${options}</select>
-  </td>`;
+  return `<td ${shiftAttr}${changedTitle}${styleAttr} class="result-day repair-edit-cell${edited ? " repair-edited-cell repair-current-user-cell" : markClass} ${colorClass}"><select data-repair-row="${rowIndex}" data-repair-day="${day}" class="compact-select ${colorClass}"${styleAttr}>${options}</select></td>`;
 }
 
 function repairChangedCellSet(result) {
@@ -1834,9 +1988,20 @@ function updateRenderedShiftColors() {
 
 function applyShiftColorClass(element, code) {
   element.classList.remove("shift-day", "shift-night", "shift-off-night", "shift-off", "shift-leave", "shift-custom");
-  if (!state.flags.showShiftColors) return;
+  element.style.backgroundColor = "";
+  if (!state.flags.showShiftColors || !code) return;
   const colorClass = shiftClass(code);
   if (colorClass) element.classList.add(colorClass);
+  if (colorClass === "shift-custom") element.style.backgroundColor = customShiftBackground(code);
+}
+
+function syncRepairLockControls() {
+  const locked = state.repairEditing;
+  $("yearInput").disabled = locked;
+  $("monthInput").disabled = locked;
+  $("addWorkerBtn").disabled = locked;
+  document.querySelectorAll('[data-stepper-target="yearInput"], [data-stepper-target="monthInput"]').forEach((b) => { b.disabled = locked; });
+  $("inputTableWrap").querySelectorAll("[data-delete-row]").forEach((b) => { b.disabled = locked || state.workers.length <= 1; });
 }
 
 function startRepairEdit() {
@@ -1846,6 +2011,7 @@ function startRepairEdit() {
   state.repairBaseResult = deepClone(entry.result);
   state.repairDraftResult = deepClone(entry.result);
   state.repairEdits = {};
+  syncRepairLockControls();
   renderResult();
   setStatus("부분 편집 중");
 }
@@ -1855,11 +2021,8 @@ function cancelRepairEdit(shouldRender = true) {
   state.repairBaseResult = null;
   state.repairDraftResult = null;
   state.repairEdits = {};
-  if (shouldRender) {
-    renderHistory();
-    renderResult();
-    setStatus("부분 편집 취소");
-  }
+  syncRepairLockControls();
+  if (shouldRender) { renderHistory(); renderResult(); setStatus("부분 편집 취소"); }
 }
 
 async function applyRepairEdit() {
@@ -1881,20 +2044,12 @@ async function applyRepairEdit() {
     edits: lockedEdits,
   };
 
-  const controller = new AbortController();
-  state.solveAbortController = controller;
-  state.activeSolveTaskId = "resultSolve";
-  setSolveBusy(true);
-  startProgressTask("resultSolve", "부분 재생성 중", 42000);
-  setStatus("부분 재생성 중");
-  clearMessage();
+  const controller = new AbortController(), requestId = createRequestId();
+  state.solveAbortController = controller; state.activeSolveTaskId = "resultSolve"; state.activeSolveRequestId = requestId;
+  setSolveBusy(true); startProgressTask("resultSolve", "부분 재생성 중", 42000); setStatus("부분 재생성 중"); clearConflictDiagnostics();
 
   try {
-    const data = await requestJson("/api/repair", {
-      method: "POST",
-      json: payload,
-      signal: controller.signal,
-    });
+    const data = await requestJson("/api/repair", { method: "POST", json: { ...payload, request_id: requestId }, signal: controller.signal });
     if (controller.signal.aborted) return;
     if (!data.success) throw new Error(data.error || "부분 재생성에 실패했습니다.");
     completeProgressTask("resultSolve", "부분 재생성 완료");
@@ -1929,14 +2084,11 @@ async function applyRepairEdit() {
       return;
     }
     failProgressTask("resultSolve", "부분 재생성 실패");
-    showTopToast(error.message, "error", 7000);
+    if (error.diagnostics) showConflictDiagnostics(error.diagnostics, error.message);
+    showTopToast(error.diagnostics?.summary || error.message, "error", 5000);
     setStatus("부분 재생성 실패");
   } finally {
-    if (state.solveAbortController === controller) {
-      state.solveAbortController = null;
-      state.activeSolveTaskId = null;
-      setSolveBusy(false);
-    }
+    if (state.solveAbortController === controller) { state.solveAbortController = null; state.activeSolveTaskId = null; state.activeSolveRequestId = null; setSolveBusy(false); }
   }
 }
 
@@ -2019,36 +2171,24 @@ function countResultDays(result, targetCode) {
 function renderResultWarnings(result) {
   const box = $("resultWarnings");
   if (!box) return;
-
+  const items = [];
   const streaks = result?.long_off_streaks || [];
-  if (streaks.length === 0) {
-    box.classList.add("hidden");
-    box.innerHTML = "";
-    return;
+  if (streaks.length > 0) {
+    const threshold = Number(result?.long_off_streak_threshold || 5);
+    const fb = result.long_off_streak_fallback_used ? `${threshold}연속 휴무 금지 조건으로는 해를 찾지 못해 fallback을 사용했습니다.` : "fallback 없이 생성된 결과입니다. 이 경우는 재검토가 필요합니다.";
+    const details = streaks.slice(0, 4).map((it) => `${escapeHtml(it.worker_name || `#${Number(it.worker_index) + 1}`)}: ${it.start_day}~${it.end_day}일 ${it.length}연속 휴/연(자동 휴 ${Array.isArray(it.auto_days) ? it.auto_days.length : 0}, 고정 ${Array.isArray(it.fixed_days) ? it.fixed_days.length : 0})`).join(" · ");
+    items.push({ title: "연속 휴무 경고", body: `${escapeHtml(fb)} ${details}${streaks.length > 4 ? ` 외 ${streaks.length - 4}건` : ""}` });
   }
-
-  const fallbackText = result.long_off_streak_fallback_used
-    ? "5연속 휴무 금지 조건으로는 해를 찾지 못해 fallback을 사용했습니다."
-    : "fallback 없이 생성된 결과입니다. 이 경우는 재검토가 필요합니다.";
-  const details = streaks
-    .slice(0, 4)
-    .map((item) => {
-      const fixedCount = Array.isArray(item.fixed_days) ? item.fixed_days.length : 0;
-      const autoCount = Array.isArray(item.auto_days) ? item.auto_days.length : 0;
-      return `${escapeHtml(item.worker_name || `#${Number(item.worker_index) + 1}`)}: ${item.start_day}~${item.end_day}일 ${item.length}연속 휴/연(자동 휴 ${autoCount}, 고정 ${fixedCount})`;
-    })
-    .join(" · ");
-  const more = streaks.length > 4 ? ` 외 ${streaks.length - 4}건` : "";
-
-  box.innerHTML = `
-    <strong>연속 휴무 경고</strong>
-    <span>${escapeHtml(fallbackText)} ${details}${more}</span>
-  `;
+  const emDays = result?.emergency_days || [];
+  if (emDays.length > 0) items.push({ title: "예외 범위 적용", body: `${emDays.map((d) => `${d}일`).join(", ")} (총 ${emDays.length}일)` });
+  const dnDays = result?.double_night_cycle_days || [];
+  if (dnDays.length > 0) {
+    const details = dnDays.map((it) => `${escapeHtml((result.rows?.[Number(it.worker_index)]?.name || "").trim() || `#${Number(it.worker_index) + 1}`)}(${it.start_day}~${it.end_day}일)`).join(" · ");
+    items.push({ title: "야비야비 적용", body: details });
+  }
+  if (items.length === 0) { box.classList.add("hidden"); box.innerHTML = ""; return; }
+  box.innerHTML = items.map((it) => `<div class="result-warning-row"><strong>${escapeHtml(it.title)}</strong><span>${it.body}</span></div>`).join("");
   box.classList.remove("hidden");
-  console.warn("[V3] long off streaks", {
-    fallbackUsed: result.long_off_streak_fallback_used,
-    streaks,
-  });
 }
 
 function rowStats(rawDays) {
@@ -2122,21 +2262,22 @@ function setSolveBusy(isBusy) {
   $("resultSolveCancelBtn").disabled = !isBusy || state.activeSolveTaskId !== "resultSolve";
 }
 
-function cancelActiveSolve(showToast = true) {
-  const controller = state.solveAbortController;
-  const taskId = state.activeSolveTaskId;
-  if (!controller || !taskId) return;
+function createRequestId() {
+  return typeof crypto !== "undefined" && typeof crypto.randomUUID === "function"
+    ? crypto.randomUUID()
+    : `${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
+}
 
+function cancelActiveSolve(showToast = true) {
+  const controller = state.solveAbortController, taskId = state.activeSolveTaskId, requestId = state.activeSolveRequestId;
+  if (!controller || !taskId) return;
+  if (requestId) fetch(`/api/cancel/${encodeURIComponent(requestId)}`, { method: "POST", keepalive: true }).catch(() => {});
   controller.abort();
   const label = taskId === "resultSolve" ? (state.repairEditing ? "부분 재생성 취소" : "재생성 취소") : "생성 취소";
   cancelProgressTask(taskId, label);
-  state.solveAbortController = null;
-  state.activeSolveTaskId = null;
-  setSolveBusy(false);
-  setStatus(label);
-  if (showToast) {
-    showTopToast("요청을 취소했습니다. 이미 시작된 계산은 잠시 후 백그라운드에서 종료될 수 있습니다.", "warning", 5000);
-  }
+  state.solveAbortController = null; state.activeSolveTaskId = null; state.activeSolveRequestId = null;
+  setSolveBusy(false); setStatus(label);
+  if (showToast) showTopToast("요청을 취소했습니다.", "warning", 3500);
 }
 
 function isAbortError(error) {
@@ -2405,7 +2546,9 @@ async function requestJson(url, options = {}) {
   const response = await fetch(url, init);
   const data = await response.json().catch(() => ({}));
   if (!response.ok || data.success === false) {
-    throw new Error(errorMessageFromData(data, "요청에 실패했습니다."));
+    const err = new Error(errorMessageFromData(data, "요청에 실패했습니다."));
+    err.diagnostics = data.diagnostics || null;
+    throw err;
   }
   return data;
 }
@@ -2547,4 +2690,262 @@ function escapeHtml(value) {
     .replaceAll(">", "&gt;")
     .replaceAll('"', "&quot;")
     .replaceAll("'", "&#039;");
+}
+
+
+/* === Added Features: Auto Period Target, Paint Toolbar, Pastel Popover, Conflict Diagnostics === */
+function calcPeriodTargetHours(startDay, endDay) {
+  const s = clamp(startDay ?? 1, 1, state.daysInMonth), e = clamp(endDay ?? state.daysInMonth, 1, state.daysInMonth);
+  if (e < s) return 0;
+  if (!Array.isArray(state.workdays) || state.workdays.length === 0) return state.commonTargetHours;
+  let cnt = 0;
+  for (const d of state.workdays) if (d >= s && d <= e) cnt += 1;
+  return cnt * 8;
+}
+
+function isAutoPeriodTargetActive(worker) {
+  if (!state.flags.useWorkPeriod || state.commonTargetManual) return false;
+  if (state.flags.useIndividualTargets && worker.target_hours !== null && worker.target_hours !== undefined) return false;
+  const { start, end } = workerPeriodBounds(worker);
+  return start > 1 || end < state.daysInMonth;
+}
+
+function effectiveWorkerTargetHours(worker) {
+  if (state.flags.useIndividualTargets && worker.target_hours !== null && worker.target_hours !== undefined) return worker.target_hours;
+  if (state.commonTargetManual) return state.commonTargetHours;
+  if (state.flags.useWorkPeriod) {
+    const { start, end } = workerPeriodBounds(worker);
+    if (start > 1 || end < state.daysInMonth) return calcPeriodTargetHours(start, end);
+  }
+  return state.commonTargetHours;
+}
+
+function refreshRowTargetInput(rowIndex) {
+  const worker = state.workers[rowIndex];
+  if (!worker) return;
+  const input = $("inputTableWrap").querySelector(`input[data-row="${rowIndex}"][data-field="target_hours"]`);
+  if (!input) return;
+  input.value = String(effectiveWorkerTargetHours(worker));
+  if (isAutoPeriodTargetActive(worker)) { input.dataset.autoTarget = "true"; input.title = "근무 기간(주말·공휴일 제외) 기준 자동 계산값"; }
+  else { delete input.dataset.autoTarget; input.removeAttribute("title"); }
+}
+
+function refreshAllAutoTargetInputs() { state.workers.forEach((_, idx) => refreshRowTargetInput(idx)); }
+
+function renderPaintToolbar() {
+  const bar = $("paintToolbar");
+  if (!bar) return;
+  const opts = [
+    { value: "leave", label: "연", cls: "shift-leave", style: "", title: "연가 연속 입력 (좌클릭/드래그)" },
+    { value: "off", label: "휴", cls: "shift-off", style: "", title: "휴무 연속 입력 (좌클릭/드래그)" },
+    ...Object.keys(state.specialShifts).map((c) => ({ value: c, label: c, cls: "shift-custom", style: `background-color:${customShiftBackground(c)};`, title: `기타 근무(${c}) 연속 입력 (좌클릭/드래그)` })),
+  ];
+  const eraseIcon = `<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m7 21-4.3-4.3c-1-1-1-2.5 0-3.4l9.6-9.6c1-1 2.5-1 3.4 0l5.6 5.6c1 1 1 2.5 0 3.4L13 21"/><path d="M22 21H7"/><path d="m5 11 9 9"/></svg>`;
+  const html = opts.map((o) => `<button type="button" class="paint-btn ${o.cls}${state.activePaintMode === o.value ? " active" : ""}"${o.style ? ` style="${escapeHtml(o.style)}"` : ""} data-paint-mode="${escapeHtml(o.value)}" title="${escapeHtml(o.title)}" aria-pressed="${state.activePaintMode === o.value}">${escapeHtml(o.label)}</button>`).join("");
+  const clearBtn = state.activePaintMode !== null ? `<button type="button" class="paint-clear-btn" data-paint-clear title="빠른 입력 해제 (ESC)" aria-label="빠른 입력 해제">×</button>` : "";
+  bar.innerHTML = `${html}<span class="paint-divider" aria-hidden="true"></span><button type="button" class="paint-btn paint-erase-btn${state.activePaintMode === PAINT_ERASE_MODE ? " active" : ""}" data-paint-mode="${PAINT_ERASE_MODE}" title="지우기 모드 (클릭/드래그로 입력 지우기)" aria-pressed="${state.activePaintMode === PAINT_ERASE_MODE}">${eraseIcon}</button>${clearBtn}`;
+  bar.querySelectorAll("[data-paint-mode]").forEach((b) => b.addEventListener("click", () => setPaintMode(state.activePaintMode === b.dataset.paintMode ? null : b.dataset.paintMode)));
+  bar.querySelector("[data-paint-clear]")?.addEventListener("click", () => setPaintMode(null));
+}
+
+function setPaintMode(mode) {
+  state.activePaintMode = mode || null;
+  state.isPaintDragging = false;
+  $("inputTableWrap")?.classList.toggle("paint-mode-active", state.activePaintMode !== null);
+  renderPaintToolbar();
+  updatePaintCursorBadgeAppearance();
+}
+
+function ensurePaintCursorBadge() {
+  if (!state.paintCursorBadge) {
+    const b = document.createElement("div");
+    b.id = "paintCursorBadge"; b.className = "paint-cursor-badge hidden";
+    document.body.appendChild(b); state.paintCursorBadge = b;
+  }
+  return state.paintCursorBadge;
+}
+
+function updatePaintCursorBadgeAppearance() {
+  const b = ensurePaintCursorBadge(), m = state.activePaintMode;
+  if (!m) { b.classList.add("hidden"); return; }
+  b.classList.remove("hidden", "erase", "shift-leave", "shift-off", "shift-custom"); b.style.backgroundColor = "";
+  if (m === PAINT_ERASE_MODE) { b.classList.add("erase"); b.textContent = "×"; }
+  else if (m === "leave") { b.classList.add("shift-leave"); b.textContent = "연"; }
+  else if (m === "off") { b.classList.add("shift-off"); b.textContent = "휴"; }
+  else { b.classList.add("shift-custom"); b.style.backgroundColor = customShiftBackground(m); b.textContent = m; }
+}
+
+function handlePaintCursorMove(event) {
+  if (!state.activePaintMode) return;
+  const b = ensurePaintCursorBadge();
+  b.classList.remove("hidden");
+  b.style.transform = `translate3d(${event.clientX + 14}px, ${event.clientY + 14}px, 0)`;
+}
+
+function hidePaintCursorBadge() { if (state.paintCursorBadge) state.paintCursorBadge.classList.add("hidden"); }
+
+function findDaySelectFromEvent(event) {
+  const t = event.target;
+  if (!(t instanceof Element)) return null;
+  return (t instanceof HTMLSelectElement && t.dataset.day) ? t : (t.closest("td.day-cell")?.querySelector("select[data-day]") || null);
+}
+
+function handleInputTableMouseDown(event) {
+  if (!state.activePaintMode || event.button !== 0) return;
+  const select = findDaySelectFromEvent(event);
+  if (!select || select.disabled) return;
+  event.preventDefault(); state.isPaintDragging = true; applyPaintToDaySelect(select);
+}
+
+function handleInputTableMouseOver(event) {
+  if (!state.activePaintMode || !state.isPaintDragging) return;
+  const select = findDaySelectFromEvent(event);
+  if (!select || select.disabled) return;
+  applyPaintToDaySelect(select);
+}
+
+function applyPaintToDaySelect(select) {
+  const r = Number(select.dataset.row), d = Number(select.dataset.day), w = state.workers[r];
+  if (!Number.isInteger(r) || !Number.isInteger(d) || !w) return;
+  const next = state.activePaintMode === PAINT_ERASE_MODE ? "" : state.activePaintMode;
+  if (next && !isShiftAllowedForWorker(w, next)) return;
+  if ((w.fixed_shifts?.[d] || "") === next) return;
+  markDirty(); w.fixed_shifts ||= {};
+  if (next) w.fixed_shifts[d] = next; else delete w.fixed_shifts[d];
+  select.value = next; select.className = `compact-select ${shiftClass(next)}`; applyShiftColorClass(select, next);
+  scheduleGuideRefresh();
+}
+
+function ensureColorPopover() {
+  if (state.colorPopover) return state.colorPopover;
+  const pop = document.createElement("div");
+  pop.id = "pastelColorPopover"; pop.className = "pastel-color-popover hidden";
+  pop.setAttribute("role", "dialog"); pop.setAttribute("aria-label", "파스텔 색상표");
+  const grid = document.createElement("div"); grid.className = "pastel-palette-grid";
+  for (const hex of PASTEL_PALETTE_COLORS) {
+    const btn = document.createElement("button");
+    btn.type = "button"; btn.className = "pastel-swatch"; btn.dataset.swatchColor = hex;
+    btn.style.backgroundColor = hex; btn.title = hex; btn.setAttribute("aria-label", hex);
+    btn.addEventListener("mousedown", (e) => { e.preventDefault(); selectPaletteColor(hex); });
+    grid.appendChild(btn);
+  }
+  const hint = document.createElement("p"); hint.className = "pastel-popover-hint"; hint.textContent = "색상을 선택하거나 아래 칸에 #RRGGBB 입력";
+  pop.appendChild(grid); pop.appendChild(hint); document.body.appendChild(pop);
+  state.colorPopover = pop; return pop;
+}
+
+function handleColorInputFocus(event) {
+  const input = event.target;
+  if (input instanceof HTMLInputElement && input.classList.contains("hex-input") && !input.disabled) openColorPopoverForInput(input);
+}
+
+function handleShiftColorLiveInput(event) {
+  const input = event.target;
+  if (!(input instanceof HTMLInputElement) || !input.classList.contains("hex-input")) return;
+  const norm = normalizeHexColor(input.value);
+  if (!norm) return;
+  markDirty(); applyLiveHexToState(input, norm); syncColorPopoverSelection(norm);
+}
+
+function applyLiveHexToState(input, hex) {
+  const baseKey = input.dataset.colorKey, customCode = input.dataset.customColorCode;
+  const settings = normalizeShiftColorSettings(state.shiftColorSettings);
+  if (baseKey && settings[baseKey]) {
+    settings[baseKey].color = hex;
+    const prev = document.querySelector(`[data-shift-preview="${baseKey}"]`);
+    if (prev && !settings[baseKey].transparent) prev.style.background = hex;
+  } else if (customCode) {
+    settings.customByCode[customCode] ||= { color: DEFAULT_CUSTOM_SHIFT_COLOR, transparent: false };
+    settings.customByCode[customCode].color = hex;
+    const prev = $("customShiftColorList")?.querySelector(`[data-shift-custom-preview="${CSS.escape(customCode)}"]`);
+    if (prev && !settings.customByCode[customCode].transparent) prev.style.background = hex;
+  }
+  state.shiftColorSettings = settings;
+  updateShiftColorStyleVars(); updateRenderedShiftColors(); renderPaintToolbar(); updatePaintCursorBadgeAppearance();
+}
+
+function openColorPopoverForInput(input) {
+  const pop = ensureColorPopover(); state.activeColorInput = input;
+  syncColorPopoverSelection(normalizeHexColor(input.value));
+  pop.classList.remove("hidden"); positionActiveColorPopover();
+}
+
+function closeColorPopover() { state.activeColorInput = null; if (state.colorPopover) state.colorPopover.classList.add("hidden"); }
+
+function syncColorPopoverSelection(activeHex) {
+  if (!state.colorPopover) return;
+  const target = String(activeHex || "").toUpperCase();
+  state.colorPopover.querySelectorAll(".pastel-swatch").forEach((b) => b.classList.toggle("selected", b.dataset.swatchColor === target));
+}
+
+function selectPaletteColor(hex) {
+  const input = state.activeColorInput;
+  if (!input || input.disabled) return;
+  markDirty(); input.value = hex; applyLiveHexToState(input, hex); syncColorPopoverSelection(hex);
+}
+
+function positionActiveColorPopover() {
+  const input = state.activeColorInput, pop = state.colorPopover;
+  if (!input || !pop || pop.classList.contains("hidden")) return;
+  if (!document.body.contains(input) || input.disabled) { closeColorPopover(); return; }
+  const rect = input.getBoundingClientRect(), popRect = pop.getBoundingClientRect(), m = 8;
+  const left = clamp(rect.left + rect.width / 2 - popRect.width / 2, m, document.documentElement.clientWidth - popRect.width - m);
+  let top = rect.top - popRect.height - 8;
+  if (top < m) top = Math.min(rect.bottom + 8, document.documentElement.clientHeight - popRect.height - m);
+  pop.style.left = `${left}px`; pop.style.top = `${top}px`;
+}
+
+function handleColorPopoverOutsideMouseDown(event) {
+  if (!state.activeColorInput || !state.colorPopover) return;
+  const t = event.target;
+  if (!(t instanceof Node) || state.colorPopover.contains(t) || t === state.activeColorInput) return;
+  if (t instanceof HTMLInputElement && t.classList.contains("hex-input")) return;
+  closeColorPopover();
+}
+
+function showConflictDiagnostics(diagnostics, fallbackMessage = "") {
+  state.conflictDiagnostics = diagnostics || null; applyConflictHighlights();
+  const area = $("messageArea");
+  if (!diagnostics || !Array.isArray(diagnostics.items) || diagnostics.items.length === 0) { if (fallbackMessage) showMessage(fallbackMessage, "error"); return; }
+  const listHtml = diagnostics.items.map((line) => `<li>${escapeHtml(String(line).replace(/^●\s*/, ""))}</li>`).join("");
+  area.className = "message-area error conflict-panel";
+  area.innerHTML = `<div class="conflict-panel-head"><strong>${escapeHtml(diagnostics.summary || "스케줄 생성 불가 원인")}</strong><button type="button" id="clearConflictBtn" class="conflict-close-btn">강조 닫기</button></div><ul class="conflict-list">${listHtml}</ul>`;
+  area.classList.remove("hidden");
+  $("clearConflictBtn")?.addEventListener("click", clearConflictDiagnostics);
+}
+
+function clearConflictDiagnostics() { state.conflictDiagnostics = null; clearConflictHighlightClasses(); clearMessage(); }
+
+function clearConflictHighlightClasses() {
+  $("inputTableWrap").querySelectorAll(".conflict-cell, .conflict-day-head, .conflict-worker-cell").forEach((el) => {
+    el.classList.remove("conflict-cell", "conflict-day-head", "conflict-worker-cell");
+    if (el.dataset.conflictTitleApplied === "true") { el.removeAttribute("title"); delete el.dataset.conflictTitleApplied; }
+  });
+}
+
+function applyConflictHighlights() {
+  clearConflictHighlightClasses();
+  const diag = state.conflictDiagnostics;
+  if (!diag) return;
+  let firstEl = null;
+  for (const c of diag.highlight_cells || []) {
+    const td = $("inputTableWrap").querySelector(`select[data-row="${c.worker_index}"][data-day="${c.day}"]`)?.closest("td.day-cell");
+    if (!td) continue;
+    td.classList.add("conflict-cell"); td.title = c.reason || "충돌 조건"; td.dataset.conflictTitleApplied = "true";
+    if (!firstEl) firstEl = td;
+  }
+  for (const item of diag.highlight_days || []) {
+    const th = $("inputTableWrap").querySelector(`th.date-head[data-day="${item.day}"]`);
+    if (!th) continue;
+    th.classList.add("conflict-day-head"); th.title = item.reason || "일자별 인원 조건(TO) 충돌"; th.dataset.conflictTitleApplied = "true";
+    if (!firstEl) firstEl = th;
+  }
+  for (const item of diag.highlight_workers || []) {
+    const ctrl = $("inputTableWrap").querySelector(`[data-row="${item.worker_index}"][data-field="${item.field || "name"}"]`) || $("inputTableWrap").querySelector(`[data-row="${item.worker_index}"][data-field="name"]`);
+    const td = ctrl?.closest("td");
+    if (!td) continue;
+    td.classList.add("conflict-worker-cell"); td.title = td.title ? `${td.title} / ${item.reason}` : (item.reason || "충돌 조건"); td.dataset.conflictTitleApplied = "true";
+    if (!firstEl) firstEl = td;
+  }
+  if (firstEl) firstEl.scrollIntoView({ behavior: "smooth", block: "nearest", inline: "nearest" });
 }

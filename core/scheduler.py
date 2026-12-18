@@ -1,5 +1,6 @@
 ﻿from __future__ import annotations
 
+import threading
 from typing import Any, Dict, List, Tuple
 
 from ortools.sat.python import cp_model
@@ -21,7 +22,48 @@ from .models import Worker
 
 
 class SchedulerError(Exception):
+	def __init__(self, message: str, diagnostics: dict[str, Any] | None = None):
+		super().__init__(message)
+		self.diagnostics = diagnostics
+
+
+class SchedulerCancelledError(SchedulerError):
 	pass
+
+
+class _CancelSolutionCallback(cp_model.CpSolverSolutionCallback):
+	def __init__(self, cancel_event: threading.Event):
+		super().__init__()
+		self._cancel_event = cancel_event
+
+	def on_solution_callback(self) -> None:
+		if self._cancel_event.is_set():
+			self.StopSearch()
+
+
+def _solve_model_with_cancel(solver: cp_model.CpSolver, model: cp_model.CpModel, cancel_event: threading.Event | None) -> int:
+	if cancel_event is None:
+		return solver.Solve(model)
+	if cancel_event.is_set():
+		raise SchedulerCancelledError("사용자가 요청을 취소했습니다.")
+	cb, done = _CancelSolutionCallback(cancel_event), threading.Event()
+	def watch() -> None:
+		while not done.is_set():
+			if cancel_event.wait(0.05):
+				if hasattr(solver, "StopSearch"):
+					solver.StopSearch()
+				cb.StopSearch()
+				break
+	w = threading.Thread(target=watch, daemon=True)
+	w.start()
+	try:
+		status = solver.Solve(model, cb)
+	finally:
+		done.set()
+		w.join(timeout=0.5)
+	if cancel_event.is_set():
+		raise SchedulerCancelledError("사용자가 요청을 취소했습니다.")
+	return status
 
 
 class _SolveAttemptInfeasible(Exception):
@@ -47,6 +89,7 @@ FIVE_REST_STREAK_PENALTY = 1_000_000_000
 DAY_STREAK_OVER_DEFAULT_PENALTY = 100_000_000
 EMERGENCY_DAY_PENALTY = 10_000_000
 DOUBLE_NIGHT_CYCLE_PENALTY = 1_000_000
+FIXED_REST_EXTENSION_PENALTY = 500_000
 REPAIR_CHANGE_PENALTY = 100_000
 TO_TARGET_DEVIATION_PENALTY = 5_000
 FOUR_REST_STREAK_PENALTY = 2_500
@@ -197,27 +240,25 @@ def _add_rest_streak_policy(
 	five_rest_penalty: int,
 ) -> None:
 	limit_window_length = max(1, int(max_consecutive_rest)) + 1
-	penalty_by_length = {
-		3: THREE_REST_STREAK_PENALTY,
-		4: FOUR_REST_STREAK_PENALTY,
-		5: five_rest_penalty,
-	}
-	policy_lengths = sorted(set(penalty_by_length) | {limit_window_length})
+	penalty_by_length: dict[int, int] = {}
+	if limit_window_length > 3:
+		penalty_by_length[3] = THREE_REST_STREAK_PENALTY
+	if limit_window_length > 4:
+		penalty_by_length[4] = FOUR_REST_STREAK_PENALTY
+	penalty_by_length[limit_window_length] = five_rest_penalty
+	policy_lengths = sorted(penalty_by_length)
 
 	for w_idx, worker in enumerate(workers):
 		forced = forced_by_worker[w_idx]
-
+		adj_days: set[int] = set()
 		for run_start, run_end in _fixed_rest_runs(forced, num_days):
 			if run_end - run_start + 1 < 2:
 				continue
-			for adjacent_day in (run_start - 1, run_end + 1):
-				if adjacent_day < 0 or adjacent_day >= num_days:
-					continue
-				if not _is_worker_active_on_day(worker, adjacent_day):
-					continue
-				if _is_rest_streak_shift(forced.get(adjacent_day)):
-					continue
-				model.Add(x[w_idx, adjacent_day, SHIFT_OFF] == 0)
+			for adj in (run_start - 1, run_end + 1):
+				if 0 <= adj < num_days and _is_worker_active_on_day(worker, adj) and not _is_rest_streak_shift(forced.get(adj)):
+					adj_days.add(adj)
+		for adj in sorted(adj_days):
+			objective_terms.append(x[w_idx, adj, SHIFT_OFF] * FIXED_REST_EXTENSION_PENALTY)
 
 		for length in policy_lengths:
 			if num_days < length:
@@ -298,13 +339,13 @@ def _add_day_streak_policy(
 				)
 
 		for w_idx in range(len(workers)):
+			forced = forced_by_worker[w_idx]
 			for start in range(0, num_days - max_allowed):
 				window = range(start, start + max_allowed)
 				next_day = start + max_allowed
-				model.AddBoolOr(
-					[x[w_idx, day, SHIFT_DAY].Not() for day in window]
-					+ [x[w_idx, next_day, SHIFT_NIGHT].Not()]
-				)
+				if allow_user_forced_rule_violations and all(forced.get(day) == SHIFT_DAY for day in window) and forced.get(next_day) == SHIFT_NIGHT:
+					continue
+				model.AddBoolOr([x[w_idx, day, SHIFT_DAY].Not() for day in window] + [x[w_idx, next_day, SHIFT_NIGHT].Not()])
 
 	if max_allowed <= DEFAULT_MAX_CONSECUTIVE_DAY or num_days <= DEFAULT_MAX_CONSECUTIVE_DAY:
 		return
@@ -491,14 +532,19 @@ def _find_night_after_max_day_streak(
 	schedule: List[List[int | str]],
 	workers: List[Worker],
 	max_consecutive_day: int,
+	forced_by_worker: List[Dict[int, int | str]] | None = None,
+	allow_user_forced_rule_violations: bool = False,
 ) -> tuple[int, int] | None:
 	max_allowed = max(1, int(max_consecutive_day))
 	for w_idx, row in enumerate(schedule):
 		if len(row) <= max_allowed:
 			continue
+		forced = forced_by_worker[w_idx] if forced_by_worker is not None else {}
 		for start in range(0, len(row) - max_allowed):
 			next_day = start + max_allowed
 			if not _active_on_all_days(workers[w_idx], range(start, next_day + 1)):
+				continue
+			if allow_user_forced_rule_violations and all(forced.get(day) == SHIFT_DAY for day in range(start, next_day)) and forced.get(next_day) == SHIFT_NIGHT:
 				continue
 			if all(row[day] == SHIFT_DAY for day in range(start, next_day)) and row[next_day] == SHIFT_NIGHT:
 				return w_idx, start
@@ -734,8 +780,10 @@ def diagnose_infeasibility(workers: List[Worker], num_days: int, cfg: dict) -> s
         dedicated_shift = _worker_dedicated_shift(w)
         if dedicated_shift == "day" and not allow_user_forced_rule_violations:
             for d, val in forced.items():
-                if val in (SHIFT_NIGHT, SHIFT_OFF_NIGHT):
-                    reasons.append(f"● {worker_label}: 주간 전담인데 {d+1}일에 야간/비번 근무가 지정되었습니다.")
+                if val == SHIFT_NIGHT:
+                    reasons.append(f"● {worker_label}: 주간 전담인데 {d+1}일에 야간 근무가 지정되었습니다.")
+                elif val == SHIFT_OFF_NIGHT and d >= 1 and _is_worker_active_on_day(w, d - 1) and forced.get(d - 1) != SHIFT_NIGHT:
+                    reasons.append(f"● {worker_label}: 주간 전담은 전날({d}일) 야간이 없어 {d+1}일에 비번을 지정할 수 없습니다.")
         elif dedicated_shift == "night" and not allow_user_forced_rule_violations:
             for d, val in forced.items():
                 if val == SHIFT_DAY:
@@ -885,16 +933,247 @@ def _unavailable_summary(unavailable: list[str]) -> str:
     return f"배치 제외 인원: {shown}{suffix}."
 
 
-def _raise_schedule_failure(
-	workers: List[Worker],
-	num_days: int,
-	cfg: dict,
-	status: int,
-) -> None:
-	diag_msg = diagnose_infeasibility(workers, num_days, cfg)
-	if diag_msg:
-		raise SchedulerError(f"스케줄 생성이 불가능합니다.\n\n[분석 결과]\n{diag_msg}")
+def _compress_days_korean(days: list[int]) -> str:
+	uniq = sorted(set(days))
+	if not uniq:
+		return ""
+	out, s, p = [], uniq[0], uniq[0]
+	for d in uniq[1:]:
+		if d == p + 1:
+			p = d
+		else:
+			out.append(f"{s}일" if s == p else f"{s}~{p}일")
+			s = p = d
+	out.append(f"{s}일" if s == p else f"{s}~{p}일")
+	return ", ".join(out)
 
+
+def _format_unsat_core_diagnostics(core_items: list[dict[str, Any]], scope_label: str) -> dict[str, Any]:
+	shift_short = {SHIFT_DAY: "주", SHIFT_NIGHT: "야", SHIFT_OFF_NIGHT: "비", SHIFT_OFF: "휴", SHIFT_LEAVE: "연"}
+	h_cells, h_workers, h_days, lines = [], [], [], []
+	per_worker: dict[int, dict[str, Any]] = {}
+	d_rules: dict[int, list[str]] = {}
+	to_lbl = {"to_min_day": "주간 최소", "to_max_day": "주간 최대", "to_min_night": "야간 최소", "to_max_night": "야간 최대"}
+
+	def ensure_w(wi: int, wn: str) -> dict[str, Any]:
+		return per_worker.setdefault(wi, {"name": wn, "fixed": [], "rules": []})
+
+	for it in core_items:
+		t = it["type"]
+		if t == "fixed_shift":
+			wi, wn, day, rep = int(it["worker_index"]), str(it["worker_name"]), int(it["day"]), bool(it.get("is_repair_edit"))
+			s_short = shift_short.get(it["shift"], str(it["shift"]))
+			ensure_w(wi, wn)["fixed"].append((day, s_short, rep))
+			h_cells.append({"worker_index": wi, "day": day, "reason": f"{wn} {day}일 " + ("부분 편집" if rep else "고정") + f" {s_short}"})
+		elif t == "target_hours":
+			wi, wn, hrs = int(it["worker_index"]), str(it["worker_name"]), int(it["target_hours"])
+			ensure_w(wi, wn)["rules"].append(f"목표시간 {hrs}시간")
+			h_workers.append({"worker_index": wi, "field": "target_hours", "reason": f"목표시간 {hrs}시간"})
+		elif t == "dedicated_shift":
+			wi, wn, ded = int(it["worker_index"]), str(it["worker_name"]), str(it["dedicated"])
+			ensure_w(wi, wn)["rules"].append(f"{ded} 설정")
+			h_workers.append({"worker_index": wi, "field": "dedicated_shift", "reason": f"{ded} 설정"})
+		elif t in ("day_streak", "night_cycle", "prev_month_night"):
+			wi, wn = int(it["worker_index"]), str(it["worker_name"])
+			msg = "주간 최대 " + str(it["limit"]) + "일 연속 제한" if t == "day_streak" else ("야-비-휴 교대 규칙" if t == "night_cycle" else "전월 말일 야간 설정")
+			ensure_w(wi, wn)["rules"].append(msg)
+			h_workers.append({"worker_index": wi, "field": "name", "reason": msg})
+		elif t in to_lbl:
+			d_rules.setdefault(int(it["day"]), []).append(f"{to_lbl[t]} " + str(int(it["value"])) + "명")
+
+	to_days = sorted(d_rules.keys())
+	for day in to_days:
+		h_days.append({"day": day, "reason": ", ".join(d_rules[day])})
+
+	if len(to_days) == 1:
+		d0 = to_days[0]
+		summary = f"{d0}일 인원 조건(TO) 충돌: " + ", ".join(d_rules[d0])
+	elif len(to_days) > 1:
+		summary = f"{_compress_days_korean(to_days)} 인원 조건(TO) 충돌"
+		for day in to_days:
+			lines.append(f"● {day}일 인원 조건(TO): " + ", ".join(d_rules[day]))
+	elif len(per_worker) == 1:
+		only_name = str(next(iter(per_worker.values()))["name"])
+		summary = f"{only_name}의 근무 조건이 서로 충돌합니다."
+	else:
+		summary = f"아래 조건({scope_label})이 서로 충돌하여 근무표를 생성할 수 없습니다."
+
+	simple_by_day: dict[int, list[str]] = {}
+	complex_workers: list[tuple[int, dict[str, Any]]] = []
+	for wi, info in sorted(per_worker.items()):
+		w_name = str(info["name"])
+		if not info["rules"] and len(info["fixed"]) == 1:
+			day, s_short, rep = info["fixed"][0]
+			tag = f"{s_short}(편집)" if rep else s_short
+			simple_by_day.setdefault(day, []).append(f"{w_name}({tag})")
+		else:
+			complex_workers.append((wi, info))
+
+	for day, members in sorted(simple_by_day.items()):
+		lines.append(f"● {day}일 고정 입력 ({len(members)}명): " + ", ".join(members))
+
+	for _wi, info in complex_workers:
+		w_name = str(info["name"])
+		parts: list[str] = []
+		if info["fixed"]:
+			by_shift: dict[tuple[str, bool], list[int]] = {}
+			for day, s_short, rep in info["fixed"]:
+				by_shift.setdefault((s_short, rep), []).append(day)
+			fixed_texts = [("편집 " if rep else "") + f"{s_short}({_compress_days_korean(days)})" for (s_short, rep), days in by_shift.items()]
+			parts.append("고정 " + ", ".join(fixed_texts))
+		if info["rules"]:
+			parts.extend(info["rules"])
+		lines.append(f"● {w_name}: " + " + ".join(parts))
+
+	return {"summary": summary, "items": lines, "highlight_cells": h_cells, "highlight_workers": h_workers, "highlight_days": h_days}
+
+
+def _run_unsat_core_diagnostic(workers: List[Worker], worker_indices: List[int], num_days: int, cfg: dict, locked_assignments: Dict[Tuple[int, int], int | str] | None = None, include_to: bool = True, time_limit: float = 2.5) -> list[dict[str, Any]]:
+	locked_assignments = locked_assignments or {}
+	special = {str(k): int(v) for k, v in cfg["special_shifts"].items()}
+	allow_leave = bool(cfg.get("allow_leave_after_off_night", False))
+	use_double = bool(cfg.get("allow_double_night_cycle", False))
+	use_em = bool(cfg.get("use_emergency_range", False))
+	max_d_lim = max(1, int(cfg.get("max_consecutive_day", DEFAULT_MAX_CONSECUTIVE_DAY)))
+	allow_forced = bool(cfg.get("allow_user_forced_rule_violations", False))
+	min_d, max_d = int(cfg["em_min_d"] if use_em else cfg["allow_min_d"]), int(cfg["em_max_d"] if use_em else cfg["allow_max_d"])
+	min_n, max_n = int(cfg["em_min_n"] if use_em else cfg["allow_min_n"]), int(cfg["em_max_n"] if use_em else cfg["allow_max_n"])
+	model, all_s, a_vars, a_meta, x, forced_list = cp_model.CpModel(), [SHIFT_DAY, SHIFT_NIGHT, SHIFT_OFF_NIGHT, SHIFT_OFF, SHIFT_LEAVE], [], {}, {}, []
+	def add_a(meta: dict[str, Any]) -> cp_model.IntVar:
+		v = model.NewBoolVar(f"da_{len(a_vars)}")
+		a_vars.append(v)
+		a_meta[v.Index()] = meta
+		return v
+	for li, oi in enumerate(worker_indices):
+		w, wn = workers[oi], workers[oi].name or f"근무자{oi + 1}"
+		forced = _collect_forced_assignments(w, num_days)
+		rep_days = {ld for (lw, ld), lv in locked_assignments.items() if lw == oi}
+		for (lw, ld), lv in locked_assignments.items():
+			if lw == oi:
+				forced[ld] = lv
+		forced_list.append(forced)
+		credit = 0
+		for d in range(num_days):
+			for s in all_s:
+				x[li, d, s] = model.NewBoolVar(f"dx_{li}_{d}_{s}")
+			val = forced.get(d)
+			if not _is_worker_active_on_day(w, d):
+				for s in all_s:
+					model.Add(x[li, d, s] == 0)
+				continue
+			if isinstance(val, str):
+				credit += special.get(val, 0)
+				for s in all_s:
+					model.Add(x[li, d, s] == 0)
+				continue
+			model.Add(sum(x[li, d, s] for s in all_s) == 1)
+			if isinstance(val, int):
+				model.Add(x[li, d, val] == 1).OnlyEnforceIf(add_a({"type": "fixed_shift", "worker_index": oi, "worker_name": wn, "day": d + 1, "shift": val, "is_repair_edit": d in rep_days}))
+			else:
+				model.Add(x[li, d, SHIFT_LEAVE] == 0)
+		ded = _worker_dedicated_shift(w)
+		if ded in ("day", "night"):
+			a_ded = add_a({"type": "dedicated_shift", "worker_index": oi, "worker_name": wn, "dedicated": "주간 전담" if ded == "day" else "야간 전담"})
+			for d in range(num_days):
+				if not _is_worker_active_on_day(w, d):
+					continue
+				val = forced.get(d)
+				if ded == "day" and not (allow_forced and val in (SHIFT_NIGHT, SHIFT_OFF_NIGHT)):
+					model.Add(x[li, d, SHIFT_NIGHT] == 0).OnlyEnforceIf(a_ded)
+					if val != SHIFT_OFF_NIGHT:
+						model.Add(x[li, d, SHIFT_OFF_NIGHT] == 0).OnlyEnforceIf(a_ded)
+				elif ded == "night" and not (allow_forced and val == SHIFT_DAY):
+					model.Add(x[li, d, SHIFT_DAY] == 0).OnlyEnforceIf(a_ded)
+		if w.prev_month_last_day_night:
+			a_prev = add_a({"type": "prev_month_night", "worker_index": oi, "worker_name": wn})
+			model.Add(x[li, 0, SHIFT_OFF_NIGHT] == 1).OnlyEnforceIf(a_prev)
+			if num_days >= 2:
+				model.Add(x[li, 1, SHIFT_OFF] == 1).OnlyEnforceIf(a_prev)
+		a_cyc = add_a({"type": "night_cycle", "worker_index": oi, "worker_name": wn})
+		if not w.prev_month_last_day_night and forced.get(0) != SHIFT_OFF_NIGHT and not isinstance(forced.get(0), str):
+			model.Add(x[li, 0, SHIFT_OFF_NIGHT] == 0).OnlyEnforceIf(a_cyc)
+		for d in range(num_days - 1):
+			if (not _is_worker_active_on_day(w, d + 1) and forced.get(d) == SHIFT_NIGHT) or (allow_forced and _is_forced_double_night_start(forced, d)):
+				continue
+			if allow_forced and _is_forced_double_night_second(forced, d):
+				model.Add(x[li, d + 1, SHIFT_OFF] == 1).OnlyEnforceIf(a_cyc)
+				continue
+			model.AddBoolOr([x[li, d, SHIFT_NIGHT].Not(), x[li, d + 1, SHIFT_OFF_NIGHT], a_cyc.Not()])
+		for d in range(num_days - 1):
+			if (not _is_worker_active_on_day(w, d + 1) and (forced.get(d) == SHIFT_OFF_NIGHT or (d > 0 and forced.get(d - 1) == SHIFT_NIGHT))) or (allow_forced and forced.get(d) == SHIFT_OFF_NIGHT and forced.get(d + 1) is not None):
+				continue
+			opts = [x[li, d + 1, SHIFT_OFF]] + ([x[li, d + 1, SHIFT_LEAVE]] if allow_leave else []) + ([x[li, d + 1, SHIFT_NIGHT]] if use_double and d >= 1 and d + 4 < num_days else [])
+			model.AddBoolOr([x[li, d, SHIFT_OFF_NIGHT].Not(), *opts, a_cyc.Not()])
+		for d in range(1, num_days):
+			if not _is_worker_active_on_day(w, d - 1) and forced.get(d) == SHIFT_OFF_NIGHT:
+				continue
+			model.AddBoolOr([x[li, d, SHIFT_OFF_NIGHT].Not(), x[li, d - 1, SHIFT_NIGHT], a_cyc.Not()])
+		if max_d_lim < num_days:
+			a_ds = add_a({"type": "day_streak", "worker_index": oi, "worker_name": wn, "limit": max_d_lim})
+			for st in range(0, num_days - max_d_lim):
+				win = range(st, st + max_d_lim + 1)
+				if not (allow_forced and all(forced.get(day) == SHIFT_DAY for day in win)):
+					model.Add(sum(x[li, day, SHIFT_DAY] for day in win) <= max_d_lim).OnlyEnforceIf(a_ds)
+				dwin, nd = range(st, st + max_d_lim), st + max_d_lim
+				if not (allow_forced and all(forced.get(day) == SHIFT_DAY for day in dwin) and forced.get(nd) == SHIFT_NIGHT):
+					model.AddBoolOr([x[li, day, SHIFT_DAY].Not() for day in dwin] + [x[li, nd, SHIFT_NIGHT].Not(), a_ds.Not()])
+		tgt_h = 160 if getattr(w, "target_hours", 160) is None else int(w.target_hours)
+		eff = sum(8 * (x[li, d, SHIFT_DAY] + x[li, d, SHIFT_NIGHT] + x[li, d, SHIFT_OFF_NIGHT] + x[li, d, SHIFT_LEAVE]) for d in range(num_days)) + credit
+		model.Add(eff == tgt_h).OnlyEnforceIf(add_a({"type": "target_hours", "worker_index": oi, "worker_name": wn, "target_hours": tgt_h}))
+	if include_to:
+		for d in range(num_days):
+			if _daily_to_violation_is_user_forced(workers, forced_list, num_days, d, min_d, max_d, min_n, max_n, allow_forced):
+				continue
+			dc = sum(x[li, d, SHIFT_DAY] for li in range(len(worker_indices)))
+			nc = sum(x[li, d, SHIFT_NIGHT] for li in range(len(worker_indices)))
+			if min_d > 0:
+				model.Add(dc >= min_d).OnlyEnforceIf(add_a({"type": "to_min_day", "day": d + 1, "value": min_d}))
+			model.Add(dc <= max_d).OnlyEnforceIf(add_a({"type": "to_max_day", "day": d + 1, "value": max_d}))
+			if min_n > 0:
+				model.Add(nc >= min_n).OnlyEnforceIf(add_a({"type": "to_min_night", "day": d + 1, "value": min_n}))
+			model.Add(nc <= max_n).OnlyEnforceIf(add_a({"type": "to_max_night", "day": d + 1, "value": max_n}))
+	model.AddAssumptions(a_vars)
+	solver = cp_model.CpSolver()
+	solver.parameters.max_time_in_seconds = time_limit
+	solver.parameters.num_search_workers = 1
+	return [a_meta[i] for i in solver.SufficientAssumptionsForInfeasibility()] if solver.Solve(model) == cp_model.INFEASIBLE else []
+
+
+def diagnose_infeasibility_with_unsat_core(workers: List[Worker], num_days: int, cfg: dict, locked_assignments: Dict[Tuple[int, int], int | str] | None = None) -> dict[str, Any] | None:
+	special = {str(k): int(v) for k, v in cfg["special_shifts"].items()}
+	tot_tgt = sum(160 if getattr(w, "target_hours", 160) is None else int(w.target_hours) for w in workers)
+	non_to = 0
+	for idx, w in enumerate(workers):
+		forced = _collect_forced_assignments(w, num_days)
+		for (lw, ld), lv in (locked_assignments or {}).items():
+			if lw == idx:
+				forced[ld] = lv
+		for d, val in forced.items():
+			if _is_worker_active_on_day(w, d):
+				non_to += 8 if val == SHIFT_LEAVE else (special.get(val, 0) if isinstance(val, str) else 0)
+	max_d = max(int(cfg["allow_max_d"]), int(cfg["em_max_d"]) if cfg.get("use_emergency_range") else 0)
+	max_n = max(int(cfg["allow_max_n"]), int(cfg["em_max_n"]) if cfg.get("use_emergency_range") else 0)
+	max_cap = (max_d * num_days + max_n * num_days + max_n * max(0, num_days - 1)) * 8
+	if max(0, tot_tgt - non_to) > max_cap:
+		sh = max(0, tot_tgt - non_to) - max_cap
+		return {"summary": f"전체 목표시간이 최대 배치 가능 시간보다 {sh}시간 많습니다.", "items": [f"● 정규 근무 필요 시간({tot_tgt - non_to}h) > 최대 배치 가능 시간({max_cap}h)", f"● 연가/기타 근무가 최소 {(sh + 7) // 8}일 더 필요하거나 최대 TO를 늘려야 합니다."], "highlight_cells": [], "highlight_workers": [], "highlight_days": []}
+	for idx in range(len(workers)):
+		core = _run_unsat_core_diagnostic(workers, [idx], num_days, cfg, locked_assignments, include_to=False, time_limit=0.35)
+		if core:
+			return _format_unsat_core_diagnostics(core, "개인 조건 충돌")
+	g_core = _run_unsat_core_diagnostic(workers, list(range(len(workers))), num_days, cfg, locked_assignments, include_to=True, time_limit=3.0)
+	return _format_unsat_core_diagnostics(g_core, "전체 근무 조건·TO 충돌") if g_core else None
+
+
+def _raise_schedule_failure(workers: List[Worker], num_days: int, cfg: dict, status: int, locked_assignments: Dict[Tuple[int, int], int | str] | None = None) -> None:
+	diag_msg = diagnose_infeasibility(workers, num_days, cfg)
+	unsat = diagnose_infeasibility_with_unsat_core(workers, num_days, cfg, locked_assignments) if status == cp_model.INFEASIBLE else None
+	if diag_msg and unsat:
+		raise SchedulerError(f"스케줄 생성이 불가능합니다.\n\n[분석 결과]\n{diag_msg}", diagnostics={**unsat, "items": diag_msg.splitlines()})
+	if diag_msg:
+		raise SchedulerError(f"스케줄 생성이 불가능합니다.\n\n[분석 결과]\n{diag_msg}", diagnostics={"summary": "입력 조건 간 충돌이 감지되었습니다.", "items": diag_msg.splitlines(), "highlight_cells": [], "highlight_workers": [], "highlight_days": []})
+	if unsat:
+		raise SchedulerError(unsat["summary"] + "\n\n[충돌 조건]\n" + "\n".join(unsat["items"]), diagnostics=unsat)
 	if status == cp_model.INFEASIBLE:
 		raise SchedulerError("현재 조건으로는 스케줄 생성이 불가능합니다. 기본 TO 설정이나 고정 근무를 완화해 주세요.")
 	raise SchedulerError(f"제한 시간 안에 해를 찾지 못했습니다. solver 상태: {_cp_status_name(status)}")
@@ -967,10 +1246,14 @@ def _solve_with_optional_fallback(
 	cfg: dict,
 	random_seed: int = 0,
 	repair_context: dict[str, Any] | None = None,
+	cancel_event: threading.Event | None = None,
 ) -> Tuple[List[List[int | str]], str, dict[str, Any]]:
 	first_status: int | None = None
 	last_status: int | None = None
+	locked_assignments = (repair_context or {}).get("locked_assignments")
 	for plan in _attempt_plans(cfg):
+		if cancel_event is not None and cancel_event.is_set():
+			raise SchedulerCancelledError("사용자가 요청을 취소했습니다.")
 		try:
 			schedule, status_str, info = _solve_schedule_attempt(
 				workers,
@@ -981,13 +1264,14 @@ def _solve_with_optional_fallback(
 				allow_double_night_cycle=plan["allow_double_night_cycle"],
 				allow_emergency_range=plan["allow_emergency_range"],
 				repair_context=repair_context,
+				cancel_event=cancel_event,
 			)
 		except _SolveAttemptInfeasible as error:
 			last_status = error.status
 			if first_status is None:
 				first_status = error.status
 			if error.status != cp_model.INFEASIBLE:
-				_raise_schedule_failure(workers, num_days, cfg, error.status)
+				_raise_schedule_failure(workers, num_days, cfg, error.status, locked_assignments=locked_assignments)
 			continue
 
 		info["long_off_streak_fallback_used"] = bool(plan["allow_auto_five_off_streaks"])
@@ -997,7 +1281,7 @@ def _solve_with_optional_fallback(
 		info["emergency_range_enabled_in_attempt"] = bool(plan["allow_emergency_range"])
 		return schedule, status_str, info
 
-	_raise_schedule_failure(workers, num_days, cfg, last_status or cp_model.UNKNOWN)
+	_raise_schedule_failure(workers, num_days, cfg, last_status or cp_model.UNKNOWN, locked_assignments=locked_assignments)
 
 
 def solve_schedule(
@@ -1005,10 +1289,11 @@ def solve_schedule(
 	num_days: int,
 	to_cfg: dict | None = None,
 	random_seed: int = 0,
+	cancel_event: threading.Event | None = None,
 ) -> Tuple[List[List[int | str]], str, dict[str, Any]]:
 	cfg = _build_to_config(to_cfg)
 	_validate_solve_inputs(workers, num_days, cfg)
-	return _solve_with_optional_fallback(workers, num_days, cfg, random_seed)
+	return _solve_with_optional_fallback(workers, num_days, cfg, random_seed, cancel_event=cancel_event)
 
 
 def repair_schedule(
@@ -1018,6 +1303,7 @@ def repair_schedule(
 	baseline_schedule: List[List[int | str]],
 	locked_assignments: Dict[Tuple[int, int], int | str],
 	random_seed: int = 0,
+	cancel_event: threading.Event | None = None,
 ) -> Tuple[List[List[int | str]], str, dict[str, Any]]:
 	cfg = _build_to_config(to_cfg)
 	_validate_solve_inputs(workers, num_days, cfg)
@@ -1040,6 +1326,7 @@ def repair_schedule(
 		cfg,
 		random_seed,
 		repair_context=repair_context,
+		cancel_event=cancel_event,
 	)
 	info["repair_mode"] = True
 	return schedule, status_str, info
@@ -1054,6 +1341,7 @@ def _solve_schedule_attempt(
 	allow_double_night_cycle: bool,
 	allow_emergency_range: bool,
 	repair_context: dict[str, Any] | None = None,
+	cancel_event: threading.Event | None = None,
 ) -> Tuple[List[List[int | str]], str, dict[str, Any]]:
 	allow_min_d, allow_max_d = cfg["allow_min_d"], cfg["allow_max_d"]
 	allow_min_n, allow_max_n = cfg["allow_min_n"], cfg["allow_max_n"]
@@ -1161,7 +1449,8 @@ def _solve_schedule_attempt(
 			if dedicated_shift == "day":
 				if not dedicated_override:
 					model.Add(x[w_idx, d, SHIFT_NIGHT] == 0)
-					model.Add(x[w_idx, d, SHIFT_OFF_NIGHT] == 0)
+					if forced_value != SHIFT_OFF_NIGHT:
+						model.Add(x[w_idx, d, SHIFT_OFF_NIGHT] == 0)
 			elif dedicated_shift == "night":
 				if not dedicated_override:
 					model.Add(x[w_idx, d, SHIFT_DAY] == 0)
@@ -1184,6 +1473,8 @@ def _solve_schedule_attempt(
 				model.Add(x[w_idx, 0, SHIFT_OFF_NIGHT] == 0)
 
 		for d in range(num_days - 1):
+			if not _is_worker_active_on_day(worker, d + 1) and forced.get(d) == SHIFT_NIGHT:
+				continue
 			if allow_user_forced_rule_violations and _is_forced_double_night_start(forced, d):
 				continue
 			if allow_user_forced_rule_violations and _is_forced_double_night_second(forced, d):
@@ -1197,6 +1488,8 @@ def _solve_schedule_attempt(
 			])
 
 		for d in range(num_days - 1):
+			if not _is_worker_active_on_day(worker, d + 1) and (forced.get(d) == SHIFT_OFF_NIGHT or (d > 0 and forced.get(d - 1) == SHIFT_NIGHT)):
+				continue
 			if (
 				allow_user_forced_rule_violations
 				and forced.get(d) == SHIFT_OFF_NIGHT
@@ -1232,6 +1525,8 @@ def _solve_schedule_attempt(
 			])
 
 		for d in range(1, num_days):
+			if not _is_worker_active_on_day(worker, d - 1) and forced.get(d) == SHIFT_OFF_NIGHT:
+				continue
 			model.AddBoolOr([
 				x[w_idx, d, SHIFT_OFF_NIGHT].Not(),
 				x[w_idx, d - 1, SHIFT_NIGHT],
@@ -1379,13 +1674,15 @@ def _solve_schedule_attempt(
 					sum(x[w_idx, d, SHIFT_DAY] for d in range(num_days)) * PREFERENCE_MISMATCH_PENALTY
 				)
 
-	max_day = model.NewIntVar(0, num_days, "max_day_total")
-	min_day = model.NewIntVar(0, num_days, "min_day_total")
-	day_gap = model.NewIntVar(0, num_days, "day_gap")
-	model.AddMaxEquality(max_day, day_totals)
-	model.AddMinEquality(min_day, day_totals)
-	model.Add(day_gap == max_day - min_day)
-	objective_terms.append(day_gap * DAY_WORKLOAD_GAP_PENALTY)
+	comparable = [dt for w, dt in zip(workers, day_totals) if _worker_dedicated_shift(w) == "" and (w.start_day is None or w.start_day == 0) and (w.end_day is None or w.end_day == num_days - 1)]
+	if len(comparable) >= 2:
+		max_day = model.NewIntVar(0, num_days, "max_day_total")
+		min_day = model.NewIntVar(0, num_days, "min_day_total")
+		day_gap = model.NewIntVar(0, num_days, "day_gap")
+		model.AddMaxEquality(max_day, comparable)
+		model.AddMinEquality(min_day, comparable)
+		model.Add(day_gap == max_day - min_day)
+		objective_terms.append(day_gap * DAY_WORKLOAD_GAP_PENALTY)
 
 	model.Minimize(sum(objective_terms))
 
@@ -1395,7 +1692,7 @@ def _solve_schedule_attempt(
 	solver.parameters.randomize_search = True
 	solver.parameters.num_search_workers = 8
 
-	status = solver.Solve(model)
+	status = _solve_model_with_cancel(solver, model, cancel_event)
 
 	if status not in (cp_model.OPTIMAL, cp_model.FEASIBLE):
 		raise _SolveAttemptInfeasible(status)
@@ -1427,6 +1724,8 @@ def _solve_schedule_attempt(
 		schedule,
 		workers,
 		max_consecutive_day,
+		forced_by_worker=forced_by_worker,
+		allow_user_forced_rule_violations=allow_user_forced_rule_violations,
 	)
 	if invalid_night_after_day_streak is not None:
 		w_idx, start = invalid_night_after_day_streak

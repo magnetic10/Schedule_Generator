@@ -8,13 +8,11 @@
 
 ## 다운로드
 
-<a href="https://github.com/magnetic10/Schedule_Generator/releases/latest/download/work-scheduler-v3-windows.zip">
+<a href="https://github.com/magnetic10/Schedule_Generator/releases/latest/download/work-scheduler-v4-windows.zip">
   <img alt="Windows 실행파일 다운로드" src="https://img.shields.io/badge/Windows%20%EC%8B%A4%ED%96%89%ED%8C%8C%EC%9D%BC-%EB%8B%A4%EC%9A%B4%EB%A1%9C%EB%93%9C-2ea44f?style=for-the-badge">
 </a>
 
 최신 실행파일은 [Releases 페이지](https://github.com/magnetic10/Schedule_Generator/releases/latest)에서 다운받을 수 있습니다.
-
-또는 https://huggingface.co/spaces/magnetic10/schedule-generator 에서 다운로드 없이 웹 버전으로 사용할 수 있습니다.
 
 ## 화면 예시
 
@@ -37,7 +35,7 @@
 ## 실행 방법
 
 1. 배포받은 압축 파일을 풉니다.
-2. 폴더 안의 `work-scheduler-v3.exe`를 실행합니다.
+2. 폴더 안의 `work-scheduler-v4.exe`를 실행합니다.
 3. 잠시 기다리면 브라우저가 자동으로 열립니다.
 4. 브라우저에서 근무표를 작성합니다.
 
@@ -82,4 +80,5 @@ http://127.0.0.1:8007/
 
 ## 참고 사항
 
-- 이 프로그램은 Windows 전용으로 배포됩니다.
+- 이 프로그램은 Windows 환경을 기준으로 배포됩니다.
+- 업로드한 엑셀 서식과 생성한 결과 파일은 사용자의 PC 안에서만 처리됩니다.

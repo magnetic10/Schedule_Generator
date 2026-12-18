@@ -1,4 +1,4 @@
-param(
+﻿param(
     [string]$TargetPath = ""
 )
 
@@ -6,7 +6,7 @@ $ErrorActionPreference = "Stop"
 
 if (-not $TargetPath) {
     $Root = Split-Path -Parent $PSScriptRoot
-    $TargetPath = Join-Path $Root "dist\work-scheduler-v3\work-scheduler-v3.exe"
+    $TargetPath = Join-Path $Root "dist\work-scheduler-v4\work-scheduler-v4.exe"
 }
 
 $ResolvedTarget = Resolve-Path -LiteralPath $TargetPath

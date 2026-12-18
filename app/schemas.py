@@ -61,6 +61,8 @@ class MonthInfo:
     workday_count: int
     default_target_hours: int
     label: str
+    workdays: list[int] = field(default_factory=list)
+    holiday_days: list[int] = field(default_factory=list)
 
 
 @dataclass(slots=True)
@@ -104,6 +106,7 @@ class ScheduleResult:
     double_night_cycle_used: bool = False
     long_off_streak_fallback_used: bool = False
     long_off_streaks: list[dict[str, object]] = field(default_factory=list)
+    long_off_streak_threshold: int = 5
     repair_changed_count: int = 0
     repair_changed_cells: list[dict[str, object]] = field(default_factory=list)
 

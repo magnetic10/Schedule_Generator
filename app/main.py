@@ -3,6 +3,7 @@ from __future__ import annotations
 import os
 import re
 import sys
+import threading
 import uuid
 import json
 from dataclasses import asdict, is_dataclass
@@ -15,7 +16,7 @@ from fastapi.encoders import jsonable_encoder
 from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 
-from core.scheduler import SchedulerError
+from core.scheduler import SchedulerCancelledError, SchedulerError
 
 from .schemas import (
     RepairEdit,
@@ -70,7 +71,7 @@ for directory in (UPLOAD_DIR, OUTPUT_DIR, DEBUG_DIR):
     directory.mkdir(parents=True, exist_ok=True)
 
 
-app = FastAPI(title="근무표 생성기 V3")
+app = FastAPI(title="근무표 생성기 V4")
 
 if WEB_DIR.exists():
     app.mount("/web", StaticFiles(directory=str(WEB_DIR)), name="web")
@@ -123,32 +124,78 @@ def leave_guide(payload: dict[str, Any] = Body(...)):
         return _error_response(str(exc))
 
 
+_CANCEL_LOCK = threading.Lock()
+_CANCEL_EVENTS: dict[str, threading.Event] = {}
+
+
+def _acquire_cancel_event(request_id: str | None) -> threading.Event | None:
+    token = str(request_id or "").strip()
+    if not token:
+        return None
+    with _CANCEL_LOCK:
+        ev = _CANCEL_EVENTS.get(token)
+        if ev is None:
+            ev = threading.Event()
+            _CANCEL_EVENTS[token] = ev
+        return ev
+
+
+def _release_cancel_event(request_id: str | None) -> None:
+    token = str(request_id or "").strip()
+    if token:
+        with _CANCEL_LOCK:
+            _CANCEL_EVENTS.pop(token, None)
+
+
+@app.post("/api/cancel/{request_id}")
+def cancel_solve(request_id: str) -> dict[str, Any]:
+    token = str(request_id or "").strip()
+    if not token:
+        return {"success": False}
+    with _CANCEL_LOCK:
+        ev = _CANCEL_EVENTS.setdefault(token, threading.Event())
+        ev.set()
+    return {"success": True}
+
+
 @app.post("/api/solve")
 def solve(payload: dict[str, Any] = Body(...)):
+    rid = str(payload.get("request_id") or "").strip() or None
+    ev = _acquire_cancel_event(rid)
     try:
-        req = _schedule_request_from_dict(payload)
-        result = solve_request(req)
+        result = solve_request(_schedule_request_from_dict(payload), cancel_event=ev)
         response = {"success": True, "result": _to_dict(result)}
         _write_solve_debug_log(payload, response)
         return response
+    except SchedulerCancelledError as exc:
+        return _error_response(str(exc), status_code=499)
     except (SchedulerError, ValueError) as exc:
-        response = {"success": False, "error": str(exc)}
+        diag = getattr(exc, "diagnostics", None)
+        response = {"success": False, "error": str(exc), "diagnostics": diag}
         _write_solve_debug_log(payload, response)
-        return _error_response(str(exc))
+        return _error_response(str(exc), diagnostics=diag)
+    finally:
+        _release_cancel_event(rid)
 
 
 @app.post("/api/repair")
 def repair(payload: dict[str, Any] = Body(...)):
+    rid = str(payload.get("request_id") or "").strip() or None
+    ev = _acquire_cancel_event(rid)
     try:
-        req = _schedule_repair_request_from_dict(payload)
-        result = repair_request(req)
+        result = repair_request(_schedule_repair_request_from_dict(payload), cancel_event=ev)
         response = {"success": True, "result": _to_dict(result)}
         _write_solve_debug_log(payload, response)
         return response
+    except SchedulerCancelledError as exc:
+        return _error_response(str(exc), status_code=499)
     except (SchedulerError, ValueError) as exc:
-        response = {"success": False, "error": str(exc)}
+        diag = getattr(exc, "diagnostics", None)
+        response = {"success": False, "error": str(exc), "diagnostics": diag}
         _write_solve_debug_log(payload, response)
-        return _error_response(str(exc))
+        return _error_response(str(exc), diagnostics=diag)
+    finally:
+        _release_cancel_event(rid)
 
 
 @app.post("/api/upload-template")
@@ -357,6 +404,7 @@ def _schedule_result_from_dict(data: dict[str, Any]) -> ScheduleResult:
         double_night_cycle_used=bool(data.get("double_night_cycle_used", False)),
         long_off_streak_fallback_used=bool(data.get("long_off_streak_fallback_used", False)),
         long_off_streaks=list(data.get("long_off_streaks", [])),
+        long_off_streak_threshold=int(data.get("long_off_streak_threshold", 5) or 5),
         repair_changed_count=int(data.get("repair_changed_count", 0) or 0),
         repair_changed_cells=list(data.get("repair_changed_cells", [])),
     )
@@ -476,8 +524,8 @@ def _shift_options(special_shifts: dict[str, int]) -> list[dict[str, str]]:
     return options
 
 
-def _error_response(message: str, status_code: int = 422) -> JSONResponse:
-    return JSONResponse(
-        status_code=status_code,
-        content={"success": False, "error": message},
-    )
+def _error_response(message: str, status_code: int = 422, diagnostics: dict[str, Any] | None = None) -> JSONResponse:
+    content: dict[str, Any] = {"success": False, "error": message}
+    if diagnostics:
+        content["diagnostics"] = diagnostics
+    return JSONResponse(status_code=status_code, content=content)
