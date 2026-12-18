@@ -17,6 +17,7 @@
 ## 화면 예시
 
 ![근무표 생성기 화면 예시](docs/images/schedule-generator-screenshot.png)
+- 또는 https://huggingface.co/spaces/magnetic10/schedule-generator 에서 다운로드 없이 웹 버전으로 사용할 수 있습니다.
 
 ## 주요 기능
 
