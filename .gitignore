@@ -41,3 +41,7 @@ desktop.ini
 write_*_test.bin
 temp_*
 test_output.*
+
+# Temporary patch scripts & backups
+apply_*.py
+backup_before_update/
