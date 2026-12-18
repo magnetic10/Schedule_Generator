@@ -26,6 +26,7 @@ from core.data_io import (
     HEADER_KEYWORDS,
     analyze_template_v3,
     export_to_excel,
+    find_schedule_sheet_v3,
     export_to_excel_openpyxl,
     is_actual_worker_name,
 )
@@ -279,8 +280,7 @@ def _read_worker_names_from_template(path: Path) -> tuple[list[str], str | None,
 
         wb = openpyxl.load_workbook(path, data_only=True)
         try:
-            ws = wb.worksheets[0]
-            info = analyze_template_v3(ws)
+            ws, info = find_schedule_sheet_v3(wb)
             template_info = _public_template_info(info)
             names = _extract_worker_names_from_template_info(ws, info)
             if names:
@@ -297,10 +297,10 @@ def _read_worker_names_from_template(path: Path) -> tuple[list[str], str | None,
 
         wb = openpyxl.load_workbook(path, data_only=True)
         try:
-            ws = wb.worksheets[0]
-            names = _scan_worker_names_from_b_column(ws)
-            if names:
-                return names, warning, template_info
+            for ws in wb.worksheets:
+                names = _scan_worker_names_from_b_column(ws)
+                if names:
+                    return names, warning, template_info
         finally:
             wb.close()
     except Exception as exc:

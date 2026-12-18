@@ -259,6 +259,20 @@ def _is_shift_like(value) -> bool:
     return len(text) == 1 and not text.isdigit() and text not in KOREAN_DAYS
 
 
+def find_schedule_sheet_v3(wb_openpyxl):
+    last_error: Exception | None = None
+    for ws in wb_openpyxl.worksheets:
+        try:
+            info = analyze_template_v3(ws)
+            return ws, info
+        except Exception as exc:
+            last_error = exc
+            continue
+    sheet_count = len(wb_openpyxl.worksheets)
+    detail = f" ({last_error})" if last_error else ""
+    raise ValueError(f"총 {sheet_count}개 시트를 모두 확인했지만 근무표 서식을 찾지 못했습니다.{detail}")
+
+
 def analyze_template_v3(ws_openpyxl) -> dict:
     ws = ws_openpyxl
     max_row = ws.max_row or 50
@@ -958,6 +972,7 @@ def _normalize_worker_footer_separator(
     worker_count: int,
     worker_row_step: int,
     footer_row: int | None,
+    sheet_name: str | None = None,
 ) -> None:
     """근무자 수 증감 후 중간 굵은 구분선이 남지 않도록 내부선 기준으로 정리한다."""
     if not footer_row or worker_count <= 0:
@@ -966,7 +981,7 @@ def _normalize_worker_footer_separator(
     import openpyxl
 
     wb = openpyxl.load_workbook(output_path)
-    ws = wb.worksheets[0]
+    ws = wb[sheet_name] if (sheet_name and sheet_name in wb.sheetnames) else wb.worksheets[0]
     last_worker_row = worker_row_start + worker_count * worker_row_step - 1
     if last_worker_row <= 1 or footer_row <= last_worker_row:
         wb.close()
@@ -1032,6 +1047,7 @@ def _finalize_basic_template_layout(
     num_days: int,
     year: int | None = None,
     month: int | None = None,
+    sheet_name: str | None = None,
 ) -> None:
     """기본 틀 계열의 통계 수식과 테두리를 최종 구조 기준으로 재작성한다."""
     if worker_count <= 0 or num_days <= 0:
@@ -1041,7 +1057,7 @@ def _finalize_basic_template_layout(
     from openpyxl.styles import Side
 
     wb = openpyxl.load_workbook(output_path)
-    ws = wb.worksheets[0]
+    ws = wb[sheet_name] if (sheet_name and sheet_name in wb.sheetnames) else wb.worksheets[0]
 
     label_row = day_row or date_row
     last_date_col = date_col_start + num_days - 1
@@ -1381,8 +1397,8 @@ def export_to_excel_openpyxl(
 
     wb = openpyxl.load_workbook(template_path, data_only=False)
     try:
-        ws = wb.worksheets[0]
-        info = analyze_template_v3(ws)
+        ws, info = find_schedule_sheet_v3(wb)
+        target_sheet_name = ws.title
         merged_ranges = _read_merged_ranges(ws)
         _unmerge_ranges_openpyxl(ws, merged_ranges)
 
@@ -1551,6 +1567,7 @@ def export_to_excel_openpyxl(
             num_days=num_days,
             year=year,
             month=month,
+            sheet_name=target_sheet_name,
         )
     elif diff != 0:
         _normalize_worker_footer_separator(
@@ -1559,6 +1576,7 @@ def export_to_excel_openpyxl(
             worker_count=len(workers),
             worker_row_step=w_row_step,
             footer_row=footer_row_new,
+            sheet_name=target_sheet_name,
         )
 
 
@@ -1579,8 +1597,8 @@ def export_to_excel(template_path: str, output_path: str,
     try:
         wb_tmp = openpyxl.load_workbook(template_path, data_only=False)
         try:
-            ws_tmp = wb_tmp.worksheets[0]
-            info = analyze_template_v3(ws_tmp)
+            ws_tmp, info = find_schedule_sheet_v3(wb_tmp)
+            target_sheet_name = ws_tmp.title
             merged_ranges = _read_merged_ranges(ws_tmp)
         finally:
             wb_tmp.close()
@@ -1602,7 +1620,7 @@ def export_to_excel(template_path: str, output_path: str,
     xw_app = xw.App(visible=False)
     try:
         wb = xw_app.books.open(os.path.abspath(template_path))
-        ws = wb.sheets[0]
+        ws = wb.sheets[target_sheet_name]
         _unmerge_ranges_xw(ws, merged_ranges)
 
         korean_days = ["월", "화", "수", "목", "금", "토", "일"]
@@ -1768,6 +1786,7 @@ def export_to_excel(template_path: str, output_path: str,
             num_days=num_days,
             year=year,
             month=month,
+            sheet_name=target_sheet_name,
         )
     elif diff != 0:
         _normalize_worker_footer_separator(
@@ -1776,6 +1795,7 @@ def export_to_excel(template_path: str, output_path: str,
             worker_count=len(workers),
             worker_row_step=w_row_step,
             footer_row=footer_row_new,
+            sheet_name=target_sheet_name,
         )
 
     # 템플릿의 색상과 서식은 항상 보존한다. apply_shift_colors는 V3에서 무시한다.
